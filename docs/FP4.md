@@ -39,3 +39,13 @@ Branch `fp4` of ios-sweet. Observations are from the phone unless marked as from
 No ufsrw / rootrw: sweet_ufs stays read-only and the persistent log (needs ufsrw) is off.
 Root on f2fs userdata is expected to fail to mount: that is the stop point for this milestone.
 `dtb/fp4-boot.dtb` (from the factory boot.img) is git-ignored; copy it in locally.
+
+## First XNU boot (2026-12-19, image shim-boot-fp4-xnu1, kernel CI run 50465843876)
+- CI: macos-14 runner retired (2026-11-02) -> macos-15 + Xcode 16; patch 0083 backports IORPC.kernelContent.
+- Observed on screen: platform expert, SWEET AKS/WDT/SURF/HID/BATTERY registered;
+  `SWEET FB: AppleCLCD 1080x2340 stride 4320 at 0xa0000000 ... presented as 1125x2436`;
+  cpu0 initCPU EL1, SGI1 OK; zone_init done; BSD root ufsroot0 (major 1, minor 0).
+- Stops as planned: `hfs_ValidateHFSPlusVolumeHeader: unknown Volume Signature : 19aa`,
+  `cannot mount root, errno = 19`, mount(N) retried forever (userdata is still Android f2fs).
+  UFS reads through the kernel driver work; nothing was written (no ufsrw/rootrw).
+- Next: cpus=8 (image shim-boot-fp4-xnu2-8cpu), then the iOS root into userdata (destructive, needs backups).
