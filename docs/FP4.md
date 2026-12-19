@@ -86,3 +86,8 @@ Root on f2fs userdata is expected to fail to mount: that is the stop point for t
   s2cr = 0x3e. GPII0 channels start (ch 2/2, ev 1). First TX transfer (AHB addr write, 5 bytes):
   timeout, ch0 state 15 (error), glob 0x1. Next image dumps errlog fields, ring pointers and
   SMMU fault registers.
+- Diagnostic boot (touch6): after the first TX doorbell: ch0 state 15, glob 0x1, errlog 0x6010
+  (routine 0, type 1, code 6, chid 0), event ring empty, sGFSR 0, but cb62 FSR 0x2 (translation
+  fault) FAR 0x5_1a1bf001 FSYNR0 0x600011 (write) SCTLR 0. So the bypass-quirk context bank does
+  not give an identity path here (hypervisor-owned stage 2, or cb62 shared). Next idea: a real S1
+  context with our own identity page table for the GPI buffers (Android uses IOVA 0x100000-0x200000).
