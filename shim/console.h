@@ -1,10 +1,13 @@
 #pragma once
 #include <stdint.h>
 
-#define FB_BASE		0x9c000000UL	/* reserved-memory cont_splash_region */
+#define FB_BASE		0xa0000000UL	/* FP4 reserved-memory cont_splash_region (0x2300000) */
 #define FB_W		1080
-#define FB_H		2400
-#define FB_STRIDE	(FB_W * 4)	/* a8r8g8b8, matches mainline simplefb */
+#define FB_H		2340
+/* FP4: splash pixel format not measured yet -> runtime-selectable */
+extern uint32_t con_bpp;		/* bytes per pixel: 4 (a8r8g8b8) or 3 (r8g8b8) */
+extern uint32_t con_stride;	/* bytes per line */
+#define FB_STRIDE	con_stride
 
 #define RED	0xffff0000U
 #define BLUE	0xff0000a0U
@@ -14,7 +17,9 @@
 
 extern volatile uint32_t *con_fb;
 
+void con_format(uint32_t bpp, uint32_t stride);
 void con_clear(uint32_t bg);
+void con_bars(void);
 void con_skip(void);
 void con_str(const char *label, const char *s);
 void con_hex(const char *label, uint64_t v);

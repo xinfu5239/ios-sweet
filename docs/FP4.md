@@ -1,0 +1,41 @@
+# Fairphone 4 (SM7225 "lagoon") port notes
+
+Branch `fp4` of ios-sweet. Observations are from the phone unless marked as from the DT.
+
+## Measured on the phone (shim diag1/diag2, 2026-12-19)
+- Stock ABL (SREL.15.20.1, Android 15) accepts `fastboot boot` of a header v2 boot.img
+  (same offsets as sweet). os_version/os_patch_level mirror stock: 11.0.0 / 2026-08.
+- ABL loads the shim Image at 0xa2480000, ramdisk at 0xaa3fe000, DTB at 0xaa1fd000. Entry EL1, MPIDR 0x81000000.
+- Framebuffer: cont_splash 0xa0000000, 1080x2340, a8r8g8b8, stride 4320, HX83112A video mode (no kick).
+- ID_AA64MMFR0 0x101122 (16K granule, 40-bit PA), ISAR0 0x0000100010211120 (v8.2: LSE, RDM, DotProd).
+- PSCI 1.1 / SMCCC 1.1 over SMC. CPU_ON: all 7 secondaries, MPIDR 0x81000n00 (test with MMU off).
+  SYSTEM_RESET2 is reported as supported (unlike sweet).
+- GICv3 GICD 0x17a00000 / GICR 0x17a60000; GICD_CTLR 0x10 -> 0x12, ICC_CTLR 0x8440;
+  vtimer INTID 19: 30 IRQs / 300 ms; SGI1 10/10; INTID 28 pending (same as sweet).
+- UFS ufshc@0x1d84000 left running by ABL: UFSHCI 3.0, hce=1, hcs=0x10f; TUR/READ CAPACITY/READ ok.
+  LUN0 4K blocks, ~256 GB; userdata lba 0x39d4cd (~222 GiB, f2fs), super 6 GiB.
+- Shim reset (IMEM 0x77665500 + PSCI SYSTEM_RESET) boots Android, not fastboot.
+
+## From the live DT (not yet exercised)
+- RAM: <0x80000000 0x3bb00000>, <0xc0000000 0xc0000000>, <0x1_80000000 0x1_00000000>.
+  All fixed no-map carve-outs are below 0xc3900000 -> kernel RAM = 0x1_00000000 + 0xf8000000 (`mkadt.py --highmem`).
+- Keys: power/vol-down = PM6350 PON (SID0, PPID 0x008); vol-up = PM6350 GPIO2 (SID0, PPID 0x0c1).
+- Touch: Himax HX83112A @0x48 on GENI i2c@0x988000 (QUP1 SE2), IRQ TLMM gpio22, RST gpio21,
+  SDA/SCL gpio19/20 mux 1, TLMM 0xf100000. GCC (mainline gcc-sm6350.c): vote 0x52000 bits 16-19,22;
+  RCG 0x22278; branches 0x22004/0x22008/0x2200c/0x22010/0x22274. Firmware lives in IC flash.
+- USB: DWC3 0x0a600000 (same), QUSB2 PHY 0x088e3000 (sweet: 0x088e2000), GCC offsets differ.
+
+## Kernel changes (xnu/patches/0082-fp4-board.patch)
+- Early framebuffer 0xa0000000, 2340 lines (start.s, arm_vm_init.c, sweet_early.c).
+- SweetHIDTouch: panel 1080x2340 inside the 1125x2436 canvas; surface 67x145 mm.
+- sweet_keys: vol-up PPID 0x0c1.
+- sweet_touch and sweet_usb default OFF (sweet hardware addresses); opt in with sweettouch=1 / sweetusb=N.
+
+## First kernel boot (goal: "waiting for root device", nothing written)
+    python3 tools/mkadt.py shim/out/fp4-hi.adt --highmem
+    python3 tools/mkpayload.py xnu/out/kernel.development.sweet shim/out/fp4-hi.adt shim/out/payload.bin \
+      --cmdline 'debug=0xc serial=3 cpus=1 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 wdt=-1'
+    (cd shim && ./build.sh out/payload.bin)
+No ufsrw / rootrw: sweet_ufs stays read-only and the persistent log (needs ufsrw) is off.
+Root on f2fs userdata is expected to fail to mount: that is the stop point for this milestone.
+`dtb/fp4-boot.dtb` (from the factory boot.img) is git-ignored; copy it in locally.

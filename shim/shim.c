@@ -370,27 +370,90 @@ static uint32_t to_us(uint64_t ticks)
 	return ticks * 10 / 192;	/* 19.2 MHz */
 }
 
+/*
+ * FP4 milestone 1 diagnostic (no payload in the ramdisk).
+ * Splash byte statistics are taken before anything is drawn: in a8r8g8b8
+ * byte lane 3 (alpha) is constant, in r8g8b8 no lane is.
+ */
+static uint32_t lane_or[4], lane_and[4], lane_ff[4];
+
+static void splash_stats(void)
+{
+	volatile uint8_t *fb = (volatile uint8_t *)FB_BASE;
+	for (int k = 0; k < 4; k++) {
+		lane_or[k] = 0;
+		lane_and[k] = 0xff;
+		lane_ff[k] = 0;
+	}
+	/* rows 600..1800 at 32bpp/4320 = the logo area; 4MB sample */
+	for (uint64_t i = 600UL * 4320; i < 1800UL * 4320; i++) {
+		uint8_t b = fb[i];
+		lane_or[i & 3] |= b;
+		lane_and[i & 3] &= b;
+		lane_ff[i & 3] += (b == 0xff);
+	}
+}
+
+static void show_format(char tag, uint32_t bpp, uint32_t stride, uint32_t bg)
+{
+	con_format(bpp, stride);
+	con_bars();
+	delay_ms(4000);
+	con_clear(bg);
+	char t[] = "FORMAT ?";
+	t[7] = tag;
+	con_str("FP4", t);
+	con_hex2("FMT", "bpp=", bpp, "stride=", stride);
+	con_skip();
+	con_str("NOTE", "if this text is sharp,");
+	con_str("", "this format is right");
+	con_skip();
+	for (int k = 0; k < 4; k++) {
+		char l[] = "LANE0";
+		l[4] = '0' + k;
+		con_hex2(l, "or=", lane_or[k], "and=", lane_and[k]);
+		con_hex2("", "ff=", lane_ff[k], 0, 0);
+	}
+}
+
 void shim_main(uint64_t dtb)
 {
 	struct mmu_info mi;
 
-	/* An xnu payload in the ramdisk means: boot it (MMU stays off). */
+	stage = "splash stats";
+	splash_stats();
+
+	/* diag1: format A (a8r8g8b8, stride 4320) confirmed on the panel. */
+	con_format(4, FB_W * 4);
 	stage = "loader";
 	con_clear(RED);
-	con_str("SHIM", "sweet milestone 4: xnu loader");
+	con_str("SHIM", "FP4 diag2: ufs + smp");
+	con_hex2("DTB", "at=", dtb, "magic=", dtb ? __builtin_bswap32(rd32(dtb)) : 0);
+	con_hex2("EL", "cur=", rsr("CurrentEL") >> 2, "mpidr=", rsr("mpidr_el1"));
+	con_hex("MMFR0", rsr("id_aa64mmfr0_el1"));
+	con_hex("PFR0", rsr("id_aa64pfr0_el1"));
+	con_hex("ISAR0", rsr("id_aa64isar0_el1"));
+	con_hex("SCTLR", rsr("sctlr_el1"));
 	con_skip();
-	const char *why = loader_boot(dtb);
+	const char *why = loader_boot(dtb);	/* returns: no payload */
 	con_str("LOADER", why);
 	con_skip();
 
-	/* No payload: probe the internal UFS while the MMU is still off. */
+	/* Internal UFS, read-only probe (no SCSI WRITE exists in ufs.c). */
 	stage = "ufs";
 	test_ufs();
 	con_skip();
-	/* Keep the probe results on screen (later tests clear it); reset after 3 min. */
-	con_str("UFS", "probe done, reset in ~3 min");
-	delay_ms(180000);
-	reset(20);
+	con_str("UFS", "PHOTO NOW - smp test in 60s");
+	delay_ms(60000);
+
+	/* diag1: CPU_ON ret=0 but mpidr unread after MMU on (cache). MMU still off here. */
+	con_clear(RED);
+	con_str("SHIM", "FP4 diag2: smp (mmu off)");
+	con_skip();
+	test_smp();
+	con_skip();
+	con_str("SMP", "PHOTO NOW - mmu/gic in 30s");
+	delay_ms(30000);
 
 	stage = "fill off";
 	uint64_t fill_off = ticks_fill(RED);
@@ -405,31 +468,27 @@ void shim_main(uint64_t dtb)
 	if (rc)
 		con_clear(RED);
 
-	con_str("SHIM", "sweet milestone 3");
+	con_str("SHIM", "FP4 milestone 1: mmu/psci/gic");
 	con_skip();
-	con_hex2("DTB", "at=", dtb, "magic=", dtb ? __builtin_bswap32(rd32(dtb)) : 0);
 	con_hex2("IMAGE", "lo=", mi.img_lo, "hi=", mi.img_hi);
 	con_hex2("MMU", "rc=", rc, "l3=", mi.n_l3);
-	con_hex2("TTBR0", "pa=", mi.ttbr, "pa_hi=", mi.ttbr >> 32);
-	con_hex("SCTLR0", mi.sctlr_before);
-	con_hex("SCTLR1", mi.sctlr_after);
 	con_hex("TCR", rsr("tcr_el1"));
-	con_hex2("PARANGE", "mmfr0=", rsr("id_aa64mmfr0_el1") & 0xf, "tg16=", (rsr("id_aa64mmfr0_el1") >> 20) & 0xf);
-	con_skip();
 	con_hex("PAR img", mmu_probe((uintptr_t)shim_main));
 	con_hex("PAR fb", mmu_probe(FB_PHYS + 0x1000));
 	con_hex("PAR gic", mmu_probe(GICD_BASE));
-	con_hex("PAR 12G", mmu_probe(0x300000000UL));
-	con_skip();
 	con_hex2("FILL us", "off=", to_us(fill_off), "on=", to_us(fill_on));
 	con_hex2("MEM us", "off=", to_us(mem_off), "on=", to_us(mem_on));
 	con_skip();
 
 	stage = "psci";
 	con_hex2("PSCI", "ver=", smc(PSCI_VERSION, 0, 0, 0), "smccc=", smc(SMCCC_VERSION, 0, 0, 0));
+	psci_line("CPU_ON", PSCI_CPU_ON);
+	psci_line("SYSRST2", PSCI_SYSTEM_RESET2);
 	con_skip();
 	test_gic();
 
 	stage = "done";
+	con_skip();
+	con_str("DONE", "photo this screen");
 	reset(40);
 }

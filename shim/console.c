@@ -12,16 +12,48 @@
 #define LABEL_COLS	8
 
 volatile uint32_t *con_fb = (volatile uint32_t *)FB_BASE;
+uint32_t con_bpp = 4;
+uint32_t con_stride = FB_W * 4;
+
+void con_format(uint32_t bpp, uint32_t stride)
+{
+	con_bpp = bpp;
+	con_stride = stride;
+}
+
+/* One pixel at (x, y). 24bpp: byte stores (MMU off = Device memory, keep aligned). */
+static void px(int x, int y, uint32_t c)
+{
+	volatile uint8_t *base = (volatile uint8_t *)con_fb;
+	if (con_bpp == 4) {
+		*(volatile uint32_t *)(base + (uint64_t)y * con_stride + (uint64_t)x * 4) = c;
+	} else {
+		volatile uint8_t *p = base + (uint64_t)y * con_stride + (uint64_t)x * 3;
+		p[0] = c & 0xff;
+		p[1] = (c >> 8) & 0xff;
+		p[2] = (c >> 16) & 0xff;
+	}
+}
+
+/* Eight vertical colour bars over the full panel (format check). */
+void con_bars(void)
+{
+	static const uint32_t bars[8] = {
+		0xffffffffU, 0xffffff00U, 0xff00ffffU, 0xff00ff00U,
+		0xffff00ffU, 0xffff0000U, 0xff0000ffU, 0xff000000U,
+	};
+	for (int y = 0; y < FB_H; y++)
+		for (int x = 0; x < FB_W; x++)
+			px(x, y, bars[x * 8 / FB_W]);
+}
 static uint32_t con_bg;
 static int row;
 
 void con_clear(uint32_t bg)
 {
-	for (int y = 0; y < FB_H; y++) {
-		volatile uint32_t *line = con_fb + y * (FB_STRIDE / 4);
+	for (int y = 0; y < FB_H; y++)
 		for (int x = 0; x < FB_W; x++)
-			line[x] = bg;
-	}
+			px(x, y, bg);
 	con_bg = bg;
 	row = 0;
 }
@@ -37,12 +69,9 @@ static void put_char(int col, char ch, uint32_t fg)
 	for (int gy = 0; gy < 16; gy++)
 		for (int gx = 0; gx < 8; gx++) {
 			uint32_t c = (g[gy] & (0x80 >> gx)) ? fg : con_bg;
-			for (int sy = 0; sy < SCALE; sy++) {
-				volatile uint32_t *p = con_fb + (y0 + gy * SCALE + sy) * (FB_STRIDE / 4)
-						       + x0 + gx * SCALE;
+			for (int sy = 0; sy < SCALE; sy++)
 				for (int sx = 0; sx < SCALE; sx++)
-					p[sx] = c;
-			}
+					px(x0 + gx * SCALE + sx, y0 + gy * SCALE + sy, c);
 		}
 }
 
