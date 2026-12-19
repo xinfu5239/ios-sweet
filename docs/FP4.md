@@ -62,3 +62,9 @@ Root on f2fs userdata is expected to fail to mount: that is the stop point for t
   (sweet_sample "SMP --- sample 3" = >5 min uptime), backboardd IOKit matching for IOAcceleratorES (none, as on sweet),
   launchd respawning xpcproxy / fairplayd.H2 / bluetoothd. No panic seen.
 - Kernel console drawn over the GUI hides it: next image shim-boot-fp4-ios2-noconsole adds sweetfb_noconsole=1.
+
+## 🎉 Lock screen (2026-12-19 20:15 local, image shim-boot-fp4-ios2-noconsole, same root)
+- iOS 16.7.16 lock screen on the FP4 panel: status bar (battery, static 100 % charging), date/clock,
+  camera button, home indicator. Clock reads "Wednesday, December 31 4:24": no RTC, time starts at the
+  Unix epoch (shown in US Pacific time) and counts uptime.
+- Touch still off (sweettouch=0). Next: Himax HX83112A driver (porting step 7).
