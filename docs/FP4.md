@@ -81,3 +81,8 @@ Root on f2fs userdata is expected to fail to mount: that is the stop point for t
   unmatched streams fault), IDR0=0x4c017e47 (71 SMRs), 4 valid SMRs, none for the GPI's SID 0x4d6.
   GPII0-5 all free. Next image claims a free SMR for 0x4d6 (S2CR bypass, or the arm-smmu-qcom
   bypass quirk: last CB with SCTLR=0, CBAR S1_TRANS_S2_BYPASS).
+- SMMU: S2CR bypass reads back as 0x200ff (fault): qcom bypass quirk, cb62 (SCTLR was 0x9e4671e,
+  CBAR 0, not referenced by any valid SMR) -> SCTLR 0, CBAR S1_TRANS_S2_BYPASS; smr70 = 0x800004d6,
+  s2cr = 0x3e. GPII0 channels start (ch 2/2, ev 1). First TX transfer (AHB addr write, 5 bytes):
+  timeout, ch0 state 15 (error), glob 0x1. Next image dumps errlog fields, ring pointers and
+  SMMU fault registers.
