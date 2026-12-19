@@ -54,3 +54,11 @@ Root on f2fs userdata is expected to fail to mount: that is the stop point for t
 - `SWEET UFS: "userdata" on LUN 0: first block 0x39d4cd, 227303 MiB, read-only, DMA at 0x104604000`.
 - `SWEET KEYS: arb=0x50010000 apids=512 ... gpio=0x1/1 mode=0/1 en=0x80/1 subtype=0x10/1`: PM6350 GPIO2
   (vol-up, PPID 0x0c1) found and configured as input. `SWEET TOUCH: disabled (sweettouch=0)` as intended.
+
+## First iOS boot (2026-12-19, image shim-boot-fp4-ios1, root ios16-root.simg flashed to userdata)
+- Root image built in WSL2 with a custom kernel (HFS+ built in; the stock WSL kernel has no hfsplus and an
+  out-of-tree module is refused: "disagrees about version of symbol module_layout").
+- Observed: HFS+ root mounted, launchd ran, Apple logo drawn, backboardd + SpringBoard running
+  (sweet_sample "SMP --- sample 3" = >5 min uptime), backboardd IOKit matching for IOAcceleratorES (none, as on sweet),
+  launchd respawning xpcproxy / fairplayd.H2 / bluetoothd. No panic seen.
+- Kernel console drawn over the GUI hides it: next image shim-boot-fp4-ios2-noconsole adds sweetfb_noconsole=1.
