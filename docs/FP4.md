@@ -49,3 +49,8 @@ Root on f2fs userdata is expected to fail to mount: that is the stop point for t
   `cannot mount root, errno = 19`, mount(N) retried forever (userdata is still Android f2fs).
   UFS reads through the kernel driver work; nothing was written (no ufsrw/rootrw).
 - Next: cpus=8 (image shim-boot-fp4-xnu2-8cpu), then the iOS root into userdata (destructive, needs backups).
+- 8 cores (image shim-boot-fp4-xnu2-8cpu, cpus=8): `SWEET CPU: 8/8 CPUs initialized, SGI1 verified`
+  (cpu6/7 = A77 at MPIDR 0x600/0x700, PSCI CPU_ON rc=0).
+- `SWEET UFS: "userdata" on LUN 0: first block 0x39d4cd, 227303 MiB, read-only, DMA at 0x104604000`.
+- `SWEET KEYS: arb=0x50010000 apids=512 ... gpio=0x1/1 mode=0/1 en=0x80/1 subtype=0x10/1`: PM6350 GPIO2
+  (vol-up, PPID 0x0c1) found and configured as input. `SWEET TOUCH: disabled (sweettouch=0)` as intended.
