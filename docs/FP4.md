@@ -77,3 +77,7 @@ Root on f2fs userdata is expected to fail to mount: that is the stop point for t
 - Clearing SE_FIFO_IF_DISABLE (SE+0x2008) from EL1 faulted: the phone dropped into Qualcomm crash-dump
   mode (USB 05c6:900e). Reverted; 0084 now stops cleanly when the SE is GSI-only.
 - Next: GPI DMA (gpi_dma1) I2C transfers as Linux i2c-qcom-geni GPI mode + qcom/gpi.c.
+- GPI DMA path (polled gpi.c port) reached the SMMU check: apps SMMU sCR0=0x2d0406 (USFCFG=1:
+  unmatched streams fault), IDR0=0x4c017e47 (71 SMRs), 4 valid SMRs, none for the GPI's SID 0x4d6.
+  GPII0-5 all free. Next image claims a free SMR for 0x4d6 (S2CR bypass, or the arm-smmu-qcom
+  bypass quirk: last CB with SCTLR=0, CBAR S1_TRANS_S2_BYPASS).
