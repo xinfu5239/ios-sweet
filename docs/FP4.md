@@ -68,3 +68,12 @@ Root on f2fs userdata is expected to fail to mount: that is the stop point for t
   camera button, home indicator. Clock reads "Wednesday, December 31 4:24": no RTC, time starts at the
   Unix epoch (shown in US Pacific time) and counts uptime.
 - Touch still off (sweettouch=0). Next: Himax HX83112A driver (porting step 7).
+
+## Touch status (2026-12-19 evening)
+- QUP1 SE2 clocks: vote 0x52000 bits 16-19,22 ok; DFS level0 = XO/1; m_ahb/s_ahb branches are
+  hardware-gated (bit 1) and read CLK_OFF when idle, so their halt check is skipped (as Linux does).
+- SE2: fw=0x303 (I2C), 32-bit x16 FIFOs, but GENI_IF_DISABLE_RO (0x64) bit 0 = FIFO_IF_DISABLE:
+  TZ/XBL configured it for GSI (GPI DMA) only.
+- Clearing SE_FIFO_IF_DISABLE (SE+0x2008) from EL1 faulted: the phone dropped into Qualcomm crash-dump
+  mode (USB 05c6:900e). Reverted; 0084 now stops cleanly when the SE is GSI-only.
+- Next: GPI DMA (gpi_dma1) I2C transfers as Linux i2c-qcom-geni GPI mode + qcom/gpi.c.
