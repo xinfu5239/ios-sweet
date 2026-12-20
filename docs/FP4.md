@@ -91,3 +91,9 @@ Root on f2fs userdata is expected to fail to mount: that is the stop point for t
   fault) FAR 0x5_1a1bf001 FSYNR0 0x600011 (write) SCTLR 0. So the bypass-quirk context bank does
   not give an identity path here (hypervisor-owned stage 2, or cb62 shared). Next idea: a real S1
   context with our own identity page table for the GPI buffers (Android uses IOVA 0x100000-0x200000).
+
+### Touch / GPI SMMU (2026-12-20)
+- No context bank reads back all-zero (CB registers reset UNKNOWN); pick by SCTLR.M=0 and no visible SMR referencing it.
+- touch7b: cb61 as stage-1 (4K, T0SZ 32, IOVA 0x100000 -> DMA area) + smr70 = 0x800004d6. Read back SCTLR 0x67, CBAR 0x1f300, s2cr 0x3d.
+- GPI ch0 took 3 TREs (wp 0x101030), rp stayed at 0x101000, ch0 state 5, no event, errlog 0, sGFSR 0.
+- cb61 FSR 0x402 (TF, AArch64 format), FAR 0x1_1e03f28d (write), FSYNR0 0x1e0010: not one of our IOVAs, so another stream may share the bank. Next build tests each bank for foreign faults (50 ms) before routing 0x4d6 to it, and logs the fault SID (CBFRSYNRA).
