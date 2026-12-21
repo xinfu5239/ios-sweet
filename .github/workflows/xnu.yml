@@ -58,7 +58,21 @@ jobs:
 
       - name: Deps
         run: |
-          brew install jq gum bash cmake ninja
+          # Homebrew has no Intel bottles any more: on macos-15-intel every
+          # formula builds from source (gum pulls in a full Go toolchain, and
+          # the cmake upgrade alone took ~30 min). Install only what is
+          # missing, never upgrade, and stub gum: build.sh only uses it to ask
+          # for MACOS_VERSION interactively, which we always pass.
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 \
+            HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 HOMEBREW_NO_INSTALL_CLEANUP=1
+          missing=""
+          for f in jq cmake ninja; do command -v "$f" >/dev/null || missing="$missing $f"; done
+          brew list --formula bash >/dev/null 2>&1 || missing="$missing bash"
+          if [ -n "$missing" ]; then brew install $missing; fi
+          if ! command -v gum >/dev/null; then
+            printf '#!/bin/sh\necho "gum stub: $*" >&2\nexit 0\n' | sudo tee /usr/local/bin/gum >/dev/null
+            sudo chmod +x /usr/local/bin/gum
+          fi
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
