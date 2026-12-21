@@ -1,8 +1,203 @@
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+index 4da50d8..c66b0e4 100644
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -12,6 +12,7 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
++int sweet_rpmh_bcm_vote(const char *const *res, unsigned n);
+ 
+ /* Live downstream DT has two positional reg entries, no reg-names. */
+ #define RH_RSC_PA       0x18220000u
+@@ -44,6 +45,7 @@ int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
+ #define RH_DB_ENTRY     24u
+ #define RH_DB_MAX       0x100000u /* policy bound, not a DT size */
+ #define RH_VRM          4u
++#define RH_BCM          5u
+ #define RH_TIMEOUT_US   100000u
+ 
+ static vm_offset_t rh_rsc, rh_tcs, rh_dict, rh_db;
+@@ -159,7 +161,7 @@ rh_map(void)
+ }
+ 
+ static int
+-rh_lookup(const char *res, uint32_t *address)
++rh_lookup_type(const char *res, uint32_t *address, unsigned type)
+ {
+ 	uint32_t key[2] = {0, 0};
+ 	for (unsigned i = 0; i < 8 && res[i]; ++i) {
+@@ -186,9 +188,10 @@ rh_lookup(const char *res, uint32_t *address)
+ 				continue;
+ 			}
+ 			uint32_t addr = rh_read(rh_db, e + 16);
+-			if (slave != RH_VRM || (addr >> 16) != RH_VRM || (addr & 15u) ||
++			if (slave != type || ((addr >> 16) & 7u) != type ||
++			    (addr & (type == RH_VRM ? 15u : 3u)) ||
+ 			    !rh_range(aux + rh_db16(e + 22), rh_db16(e + 20))) {
+-				printf("SWEET RPMH: invalid VRM entry for %s\n", res);
++				printf("SWEET RPMH: invalid type-%u entry for %s\n", type, res);
+ 				return EINVAL;
+ 			}
+ 			*address = addr;
+@@ -205,6 +208,12 @@ rh_lookup(const char *res, uint32_t *address)
+ 	return 0;
+ }
+ 
++static int
++rh_lookup(const char *res, uint32_t *address)
++{
++	return rh_lookup_type(res, address, RH_VRM);
++}
++
+ static bool
+ rh_free(unsigned t)
+ {
+@@ -219,7 +228,7 @@ rh_free(unsigned t)
+ }
+ 
+ static int
+-rh_send(uint32_t address, unsigned mv)
++rh_send_cmds(const uint32_t *addrs, const uint32_t *values, unsigned ncmd)
+ {
+ 	int chosen = -1;
+ 	for (unsigned t = 0; t < RH_ACTIVE_N; ++t) {
+@@ -232,10 +241,12 @@ rh_send(uint32_t address, unsigned mv)
+ 			return EIO;
+ 		}
+ 		for (unsigned c = 0; c < rh_ncpt; ++c) {
+-			if ((enabled & (1u << c)) &&
+-			    (rh_read(rh_tcs, b + RH_ADDR + c * RH_CMD_STRIDE) & ~15u) == address) {
+-				printf("SWEET RPMH: conflicting inherited L11C request in TCS%u\n", t);
+-				return EBUSY;
++			for (unsigned k = 0; k < ncmd; ++k) {
++				if ((enabled & (1u << c)) &&
++				    (rh_read(rh_tcs, b + RH_ADDR + c * RH_CMD_STRIDE) & ~15u) == (addrs[k] & ~15u)) {
++					printf("SWEET RPMH: conflicting inherited request %#x in TCS%u\n", addrs[k], t);
++					return EBUSY;
++				}
+ 			}
+ 		}
+ 		if (chosen < 0 && rh_free(t)) {
+@@ -266,30 +277,29 @@ rh_send(uint32_t address, unsigned mv)
+ 	}
+ 	/* From here an uncertain write/timeout quarantines our slot for this boot. */
+ 	rh_poisoned = true;
+-	/* HPM (raw 7) is supported by this PMIC5 LDO; enable comes last. */
+-	const uint32_t offsets[3] = {0, 8, 4};
+-	const uint32_t values[3] = {mv, 7, 1};
+-	printf("SWEET RPMH: TCS%u ACTIVE %u mV mode=7 enable=1 irq-enable=%#x\n", t, mv, irq_en);
+-	for (unsigned c = 0; c < 3; ++c) {
++	uint32_t mask = (1u << ncmd) - 1u;
++	printf("SWEET RPMH: TCS%u ACTIVE %u cmd(s) irq-enable=%#x\n", t, ncmd, irq_en);
++	for (unsigned c = 0; c < ncmd; ++c) {
+ 		uint32_t cmd = b + c * RH_CMD_STRIDE;
++		printf("SWEET RPMH:   cmd%u addr %#x data %#x\n", c, addrs[c], values[c]);
+ 		if (!rh_sync(cmd + RH_MSGID, RH_WRITE_ACK) ||
+-		    !rh_sync(cmd + RH_ADDR, address + offsets[c]) ||
++		    !rh_sync(cmd + RH_ADDR, addrs[c]) ||
+ 		    !rh_sync(cmd + RH_DATA, values[c])) {
+ 			return EIO;
+ 		}
+ 	}
+-	if (!rh_sync(b + RH_WAIT, 7) || !rh_sync(b + RH_ENABLE, 7) ||
++	if (!rh_sync(b + RH_WAIT, mask) || !rh_sync(b + RH_ENABLE, mask) ||
+ 	    !rh_sync(b + RH_CONTROL, 0) || !rh_sync(b + RH_CONTROL, RH_AMC_EN)) {
+ 		return EIO;
+ 	}
+ 	rh_write(rh_tcs, b + RH_CONTROL, RH_AMC_EN | RH_TRIGGER);
+-	uint32_t irq = 0, idle = 0, status[3] = {0, 0, 0};
++	uint32_t irq = 0, idle = 0, status[8] = {0};
+ 	bool done = false, progress = false;
+ 	for (unsigned us = 0; us < RH_TIMEOUT_US; ++us) {
+ 		irq = rh_read(rh_tcs, RH_IRQ_STATUS);
+ 		idle = rh_read(rh_tcs, b + RH_STATUS);
+ 		bool complete = true;
+-		for (unsigned c = 0; c < 3; ++c) {
++		for (unsigned c = 0; c < ncmd; ++c) {
+ 			status[c] = rh_read(rh_tcs, b + RH_CMD_STATUS + c * RH_CMD_STRIDE);
+ 			complete &= status[c] != 0xffffffffu &&
+ 			    (status[c] & (RH_ISSUED | RH_COMPLETE)) == (RH_ISSUED | RH_COMPLETE);
+@@ -320,10 +330,19 @@ rh_send(uint32_t address, unsigned mv)
+ 		return EIO;
+ 	}
+ 	rh_poisoned = false;
+-	printf("SWEET RPMH: L11C ACTIVE vote complete (rail voltage requires hardware verification)\n");
++	printf("SWEET RPMH: ACTIVE vote complete\n");
+ 	return 0;
+ }
+ 
++static int
++rh_send(uint32_t address, unsigned mv)
++{
++	/* HPM (raw 7) is supported by this PMIC5 LDO; enable comes last. */
++	const uint32_t addrs[3] = {address, address + 8, address + 4};
++	const uint32_t values[3] = {mv, 7, 1};
++	return rh_send_cmds(addrs, values, 3);
++}
++
+ int
+ sweet_rpmh_vreg_enable(const char *res, unsigned mv)
+ {
+@@ -355,4 +374,53 @@ out:
+ 	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
+ 	return error;
+ }
++/*
++ * Bus Clock Manager votes (FP4 touch, GPI DMA): turn on the NoC hops on the
++ * QUP1 -> DDR path ("qup-memory": qhm_qup_1 -> SN6 -> SN0 -> SH0 -> MC0).
++ * Minimal vote: commit | valid | x=1 | y=1. Only these BCM names allowed.
++ */
++int
++sweet_rpmh_bcm_vote(const char *const *res, unsigned n)
++{
++	static const char *const allowed[] = {"SN6", "SN0", "SH0", "MC0", "QUP0", "CN0"};
++	uint32_t addrs[8], values[8];
++	if (!res || n == 0 || n > 3) {
++		return EINVAL;
++	}
++	for (unsigned i = 0; i < n; ++i) {
++		bool ok = false;
++		for (unsigned a = 0; a < sizeof(allowed) / sizeof(allowed[0]); ++a) {
++			ok |= !strcmp(res[i], allowed[a]);
++		}
++		if (!ok) {
++			printf("SWEET RPMH: BCM %s not allowed\n", res[i]);
++			return EINVAL;
++		}
++	}
++	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
++		return EBUSY;
++	}
++	int error = EIO;
++	if (rh_poisoned) {
++		printf("SWEET RPMH: previous uncertain transaction; refusing further access\n");
++		goto out;
++	}
++	error = rh_map();
++	for (unsigned i = 0; !error && i < n; ++i) {
++		error = rh_lookup_type(res[i], &addrs[i], RH_BCM);
++		values[i] = (1u << 30) | (1u << 29) | (1u << 14) | 1u;
++	}
++	if (!error && rh_ncpt < n) {
++		error = ENOSPC;
++	}
++	if (!error) {
++		error = rh_send_cmds(addrs, values, n);
++	}
++out:
++	if (error) {
++		printf("SWEET RPMH: BCM vote failed errno=%d\n", error);
++	}
++	__atomic_store_n(&rh_lock, 0, __ATOMIC_RELEASE);
++	return error;
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
-index 28da98f..1b19b18 100644
+index 28da98f..a6ae05b 100644
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
-@@ -13,25 +13,42 @@
+@@ -13,25 +13,43 @@
  #include <kern/thread.h>
  #include <kern/sched_prim.h>
  #include <machine/machine_routines.h>
@@ -16,6 +211,7 @@ index 28da98f..1b19b18 100644
  /* Mach MIG declaration is not included by BSD's exported thread.h. */
  extern kern_return_t thread_terminate(thread_t);
  extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
++extern int sweet_rpmh_bcm_vote(const char *const *res, unsigned n);
  extern void sweet_hid_touch(int finger, int down, int x, int y);
  void sweet_touch_init(void);
  
@@ -49,7 +245,7 @@ index 28da98f..1b19b18 100644
  /* GT9896 is Yellowstone in Xiaomi sweet-r-oss, not the Berlin protocol. */
  #define GOODIX_PID_REG   0x4022u
  #define GOODIX_EVENT_REG 0x4180u
-@@ -75,6 +92,20 @@ static struct {
+@@ -75,6 +93,20 @@ static struct {
  	vm_offset_t se, gcc, gpio;
  	bool started, dead, probing;
  	int kind, irq_hint;
@@ -70,7 +266,7 @@ index 28da98f..1b19b18 100644
  	uint32_t irq_status, irq_last, active;
  	unsigned sent, got;
  	int x[TOUCH_MAX], y[TOUCH_MAX];
-@@ -136,20 +167,29 @@ touch_gpio(unsigned pin, unsigned mux, unsigned pull, unsigned drive, bool out,
+@@ -136,20 +168,29 @@ touch_gpio(unsigned pin, unsigned mux, unsigned pull, unsigned drive, bool out,
  static bool
  touch_clocks(void)
  {
@@ -106,7 +302,7 @@ index 28da98f..1b19b18 100644
  	} else {
  		/* XO parent 0, HID divider 1 => 19.2 MHz. No PLL or voltage change. */
  		cfg = (cfg & ~(0x371fu | (1u << 20))) | 1u;
-@@ -160,8 +200,15 @@ touch_clocks(void)
+@@ -160,8 +201,15 @@ touch_clocks(void)
  			return false;
  		}
  	}
@@ -123,7 +319,7 @@ index 28da98f..1b19b18 100644
  		if (!touch_wait_clear(st.gcc, branches[i], 1u << 31)) {
  			printf("SWEET TOUCH: GCC branch %#x halted (%#x)\n", branches[i],
  			    touch_rd(st.gcc, branches[i]));
-@@ -209,12 +256,706 @@ touch_irq(void)
+@@ -209,12 +257,706 @@ touch_irq(void)
  	return st.irq_last;
  }
  
@@ -832,7 +1028,7 @@ index 28da98f..1b19b18 100644
  		return EIO;
  	}
  	if (!touch_wait_clear(st.se, SE_STATUS, 1u)) {
-@@ -247,11 +988,14 @@ touch_msg_run(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx,
+@@ -247,11 +989,14 @@ touch_msg_run(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx,
  			break;
  		}
  		if (nt && !st.sent && (irq & SE_TX_WM_IRQ)) {
@@ -851,7 +1047,7 @@ index 28da98f..1b19b18 100644
  			st.sent = nt;
  			touch_wr(st.se, SE_TX_WM, 0);
  		}
-@@ -294,7 +1038,8 @@ touch_msg(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx,
+@@ -294,7 +1039,8 @@ touch_msg(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx,
  {
  	st.irq_status = st.irq_last = 0;
  	st.sent = st.got = 0;
@@ -861,7 +1057,7 @@ index 28da98f..1b19b18 100644
  	if (st.probing) {
  		printf("SWEET TOUCH: probe xfer addr=%#x %s len=%u stretch=%u err=%d irq=%#x seen=%#x tx=%u rx=%u status=%#x\n",
  		    addr, nr ? "read" : "write", nr ? nr : nt, stretch ? 1u : 0u,
-@@ -308,6 +1053,14 @@ static int
+@@ -308,6 +1054,14 @@ static int
  touch_read(uint8_t addr, uint16_t reg, bool wide, uint8_t *buf, unsigned len)
  {
  	uint8_t ptr[2] = {(uint8_t)(reg >> 8), (uint8_t)reg};
@@ -876,7 +1072,7 @@ index 28da98f..1b19b18 100644
  	int err = touch_msg(addr, wide ? ptr : ptr + 1, wide ? 2u : 1u,
  	    NULL, 0, true);
  	if (err) {
-@@ -327,7 +1080,7 @@ touch_goodix_ack(void)
+@@ -327,7 +1081,7 @@ touch_goodix_ack(void)
  /* Raw read only: 0x8240 is the vendor's generic/older VERSION candidate,
   * not a second accepted GT9896 identity. Never try a four-byte Berlin pointer:
   * on this 16-bit IC the extra bytes would be register data writes. */
@@ -885,7 +1081,7 @@ index 28da98f..1b19b18 100644
  touch_probe_info(uint16_t reg, uint8_t *buf)
  {
  	memset(buf, 0xa5, 32);
-@@ -487,6 +1240,117 @@ touch_focaltech(void)
+@@ -487,6 +1241,117 @@ touch_focaltech(void)
  	return 0;
  }
  
@@ -1003,7 +1199,7 @@ index 28da98f..1b19b18 100644
  static bool
  touch_se_init(void)
  {
-@@ -495,6 +1359,17 @@ touch_se_init(void)
+@@ -495,6 +1360,32 @@ touch_se_init(void)
  	printf("SWEET TOUCH: se7 fw=%#x proto=%u status=%#x tx=%#x rx=%#x ios=%#x\n",
  	    fw, (fw >> 8) & 0xffu, touch_rd(st.se, SE_STATUS), tx, rx,
  	    touch_rd(st.se, 0x908));
@@ -1015,13 +1211,28 @@ index 28da98f..1b19b18 100644
 +		 * into Qualcomm crash-dump mode, USB 05c6:900e). Needs a GPI DMA path.
 +		 */
 +		printf("SWEET TOUCH: SE is GSI-only (FIFO_IF_DISABLE): using GPI DMA\n");
++		/*
++		 * diag 2026-12-21 (touch9): with no GPI register read at all, the
++		 * phone still went to 900E within ~150 ms of the first doorbell, so
++		 * the GPI's own traffic kills it. Android's I2C driver votes the
++		 * "qup-memory" path (aggre2 qhm_qup_1 -> SN6 -> SN0 -> SH0 -> DDR)
++		 * before any GPI transfer; nothing votes SN6/SN0 here. Vote them,
++		 * and do not start the GPI without the vote.
++		 */
++		static const char *const bcms[] = {"SN6", "SN0", "SH0"};
++		int bv = sweet_rpmh_bcm_vote(bcms, 3);
++		printf("SWEET TOUCH: qup-memory BCM vote SN6/SN0/SH0 -> %d\n", bv);
++		if (bv) {
++			printf("SWEET TOUCH: no bus vote; not starting GPI DMA\n");
++			return false;
++		}
 +		st.gsi = gpi_init();
 +		return st.gsi;
 +	}
  	if (((fw >> 8) & 0xffu) != 3u || (touch_rd(st.se, 0x64) & 1u) ||
  	    ((tx >> 24) & 0x3fu) != 32u || ((rx >> 24) & 0x3fu) != 32u ||
  	    ((tx >> 16) & 0x3fu) < 2u || ((rx >> 16) & 0x3fu) < 2u) {
-@@ -515,7 +1390,7 @@ touch_se_init(void)
+@@ -515,7 +1406,7 @@ touch_se_init(void)
  	touch_wr(st.se, 0xe30, touch_rd(st.se, 0xe30) | 0x0fu);
  	touch_wr(st.se, 0x24, 0x7f);
  	touch_wr(st.se, 0x20, 1);
@@ -1030,7 +1241,7 @@ index 28da98f..1b19b18 100644
  	touch_wr(st.se, SE_MCLK, (7u << 4) | 1u);
  	touch_wr(st.se, SE_SCL, (10u << 20) | (11u << 10) | 26u); /* 100 kHz */
  	/* Linux 8-bit I2C packing: MSB on the wire, LSB byte first in FIFO. */
-@@ -558,9 +1433,9 @@ touch_thread(void *arg, wait_result_t result)
+@@ -558,9 +1449,9 @@ touch_thread(void *arg, wait_result_t result)
  	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
  	printf("SWEET TOUCH: starting in %u s\n", delay_s);
  	touch_wait(delay_s * 1000u);
@@ -1042,7 +1253,7 @@ index 28da98f..1b19b18 100644
  	st.se = ml_io_map(TOUCH_SE_PA, 0x4000);
  	if (!st.gcc || !st.gpio || !st.se) {
  		printf("SWEET TOUCH: MMIO mapping failed\n");
-@@ -569,53 +1444,48 @@ touch_thread(void *arg, wait_result_t result)
+@@ -569,53 +1460,48 @@ touch_thread(void *arg, wait_result_t result)
  	if (!touch_clocks() || !touch_se_init()) {
  		goto out;
  	}
@@ -1130,7 +1341,7 @@ index 28da98f..1b19b18 100644
  			if (err) {
  				if ((errors++ % 100u) == 0) {
  					printf("SWEET TOUCH: report err=%d irq=%#x\n", err, st.irq_status);
-@@ -638,7 +1508,7 @@ out:
+@@ -638,7 +1524,7 @@ out:
  void
  sweet_touch_init(void)
  {
