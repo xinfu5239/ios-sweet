@@ -194,7 +194,7 @@ index 4da50d8..c66b0e4 100644
 +}
  #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
-index 28da98f..7c9208e 100644
+index 28da98f..4840ba6 100644
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
 @@ -13,25 +13,43 @@
@@ -1283,7 +1283,7 @@ index 28da98f..7c9208e 100644
  	st.se = ml_io_map(TOUCH_SE_PA, 0x4000);
  	if (!st.gcc || !st.gpio || !st.se) {
  		printf("SWEET TOUCH: MMIO mapping failed\n");
-@@ -569,53 +1490,48 @@ touch_thread(void *arg, wait_result_t result)
+@@ -569,53 +1490,65 @@ touch_thread(void *arg, wait_result_t result)
  	if (!touch_clocks() || !touch_se_init()) {
  		goto out;
  	}
@@ -1311,8 +1311,8 @@ index 28da98f..7c9208e 100644
 +	/*
 +	 * FP4: the HX83112A is a TDDI part powered with the panel that ABL already
 +	 * runs, and its firmware is in IC flash (Android log: "Need not update").
-+	 * No RPMh vote (the sweet L11C resource means another rail here) and no
-+	 * reset pulse (TP reset could blank the panel): configure pins, then talk.
++	 * No RPMh vote (the sweet L11C resource means another rail here). The
++	 * reset pulse below is what the vendor driver does at probe.
 +	 */
 +	printf("SWEET TOUCH: FP4 HX83112A: TLMM sda=%#x scl=%#x rst=%#x int=%#x\n",
 +	    touch_rd(st.gpio, TOUCH_GPIO_CFG(TOUCH_GPIO_SDA)),
@@ -1322,7 +1322,24 @@ index 28da98f..7c9208e 100644
 +	touch_gpio(TOUCH_GPIO_SDA, 1, 3, 0, false, false); /* qup12, pull-up, 2 mA (DT) */
 +	touch_gpio(TOUCH_GPIO_SCL, 1, 3, 0, false, false);
 +	touch_gpio(TOUCH_GPIO_INT, 0, 3, 0, false, false); /* input, pull-up */
-+	touch_wait(20);
++	/*
++	 * diag 2026-12-22 (touch11): the GPI path works now (events arrive, no
++	 * crash), but every write to 0x48 completes with code 16 and 0 bytes:
++	 * no ACK. TLMM showed rst=0, so the touch core sits in reset. The
++	 * vendor driver (hxchipset himax_platform.c / himax_mcu_pin_reset) does
++	 * this at probe with the panel already on: reset low 5 ms, high, then
++	 * 50 ms before the first I2C access (firmware loads from IC flash).
++	 */
++	printf("SWEET TOUCH: reset gpio%u cfg=%#x io=%#x; pulsing low 5 ms -> high\n", TOUCH_GPIO_RST,
++	    touch_rd(st.gpio, TOUCH_GPIO_CFG(TOUCH_GPIO_RST)),
++	    touch_rd(st.gpio, TOUCH_GPIO_IO(TOUCH_GPIO_RST)));
++	touch_gpio(TOUCH_GPIO_RST, 0, 0, 0, true, false);
++	touch_wait(5);
++	touch_gpio(TOUCH_GPIO_RST, 0, 0, 0, true, true);
++	touch_wait(100);
++	printf("SWEET TOUCH: after reset: rst io=%#x int io=%#x\n",
++	    touch_rd(st.gpio, TOUCH_GPIO_IO(TOUCH_GPIO_RST)),
++	    touch_rd(st.gpio, TOUCH_GPIO_IO(TOUCH_GPIO_INT)));
  	st.probing = true;
 -	int ge = touch_probe_info(GOODIX_PID_REG, gid);
 -	printf("SWEET TOUCH: probe 0x5d err=%d pid=%02x%02x%02x%02x fw=%02x.%02x.%02x.%02x irq=%#x\n",
@@ -1371,7 +1388,7 @@ index 28da98f..7c9208e 100644
  			if (err) {
  				if ((errors++ % 100u) == 0) {
  					printf("SWEET TOUCH: report err=%d irq=%#x\n", err, st.irq_status);
-@@ -638,7 +1554,7 @@ out:
+@@ -638,7 +1571,7 @@ out:
  void
  sweet_touch_init(void)
  {
