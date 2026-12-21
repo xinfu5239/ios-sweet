@@ -8,3 +8,5 @@ shim/out/
 xnu/out/
 xnu/out-*/
 __pycache__/
+# tools/build-local.sh cache (xnu clone, KDK libs, build tree)
+.local-build/

@@ -1,5 +1,19 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## FP4 port handoff (branch fp4, 2026-12-22) - read docs/FP4.md for every measured result
+
+- Target: Fairphone 4 (SM7225), iOS 16.7.16 root on UFS userdata (flashed), boots to the lock
+  screen; power/volume keys work. Boot via `fastboot boot` of shim images (no flashing of boot).
+- Active work: Himax HX83112A touch (I2C 0x48 on QUP1 SE2, GSI-only -> GPI DMA) in patch 0084.
+  Solved so far: SMMU stage-1 context (cb61, IOVA 0x100000) for GPI SID 0x4d6 and QUP1 wrapper
+  SID 0x4c3, GPII interrupt mode (INTSET=1, MSI_BASE=0, sources masked), RPMh BCM vote
+  SN6/SN0/SH0, event polling in RAM. 900E causes are read from a QPST/Sahara RAM dump
+  (OCIMEM TZ log; that is how the A2NOC error on IOVA 0x102000 / SID 0x4c3 was found).
+- Last device result (touch11): no crash, GPI transfers complete with code 16 / 0 bytes = no ACK;
+  touch reset GPIO21 was low. Commit b497e9e adds the vendor reset pulse (untested, touch12).
+- Builds: `gh workflow run xnu.yml --ref fp4 -f runner=macos-15` (arm64 queue is often full) or
+  `-f runner=macos-15-intel`; or on a Mac: `tools/build-local.sh --to <dir>`.
+
 ## Agent handoff / active work (2026-10-15, latest)
 
 ### >>> UPDATE 2026-10-18 (read first, then the 10-17 handoff below) <<<
