@@ -194,7 +194,7 @@ index 4da50d8..c66b0e4 100644
 +}
  #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
-index 28da98f..e8213db 100644
+index 28da98f..7c9208e 100644
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
 @@ -13,25 +13,43 @@
@@ -319,7 +319,7 @@ index 28da98f..e8213db 100644
  		if (!touch_wait_clear(st.gcc, branches[i], 1u << 31)) {
  			printf("SWEET TOUCH: GCC branch %#x halted (%#x)\n", branches[i],
  			    touch_rd(st.gcc, branches[i]));
-@@ -209,12 +257,745 @@ touch_irq(void)
+@@ -209,12 +257,736 @@ touch_irq(void)
  	return st.irq_last;
  }
  
@@ -340,6 +340,7 @@ index 28da98f..e8213db 100644
 +#define GPI_SEID         2u            /* i2c@988000 = QUP1 SE2 (DT dmas) */
 +#define GPI_PROTO_I2C    3u
 +#define GPI_SID          0x4d6u        /* DT iommus = <&apps_smmu 0x4d6 0> */
++#define QUP1_SID         0x4c3u        /* DT qupv3_1_geni_se iommus = <&apps_smmu 0x4c3 0> */
 +#define GPI_IOVA         0x100000u     /* Android: qcom,iommu-dma-addr-pool 0x100000+ */
 +#define SMMU_PA          0x15000000u   /* apps-smmu GR0 */
 +#define GPI_R(off)       ((off) - GPI_EE_OFF)
@@ -500,6 +501,11 @@ index 28da98f..e8213db 100644
 +			used_cb[(s2cr & 0x7fu) / 32u] |= 1u << ((s2cr & 0x7fu) % 32u);
 +		}
 +		uint32_t id = smr & 0xffffu, mask = (smr >> 16) & 0x7fffu;
++		if (((id ^ QUP1_SID) & ~mask & 0xffffu) == 0) {
++			printf("SWEET GPI: sid %#x already matched by smr%u (s2cr %#x); not touching\n",
++			    QUP1_SID, i, s2cr);
++			return false;
++		}
 +		if (((id ^ GPI_SID) & ~mask & 0xffffu) == 0) {
 +			printf("SWEET GPI: sid %#x already matched by smr%u (s2cr %#x); not touching\n",
 +			    GPI_SID, i, s2cr);
@@ -599,6 +605,30 @@ index 28da98f..e8213db 100644
 +		st.smmu_cbn = cb;
 +		touch_wr(g, 0xc00 + 4 * f, (0u << 16) | cb);           /* S2CR: translate via cb */
 +		touch_wr(g, 0x800 + 4 * f, (1u << 31) | GPI_SID);      /* SMR: valid, exact sid */
++		/*
++		 * The I2C data buffers are not read by the GPI's stream: Android
++		 * maps them for the QUP1 wrapper (qupv3_1_geni_se iommus 0x4c3,
++		 * i2c-qcom-geni uses wrapper_dev). diag 2026-12-22 (900E dump,
++		 * OCIMEM TZ log): "A2NOC ... 102000" = an aggre2 NoC error on our
++		 * TX buffer IOVA 0x102000 issued without a translation for it,
++		 * which TZ turns into the 900E crash. Route 0x4c3 to the same
++		 * context bank so the same IOVAs work for it.
++		 */
++		int f2 = -1;
++		for (int i = (int)f - 1; i >= 0; --i) {
++			if (!(touch_rd(g, 0x800 + 4 * (unsigned)i) & (1u << 31))) {
++				f2 = i;
++				break;
++			}
++		}
++		if (f2 < 0) {
++			printf("SWEET GPI: no second stream match entry for sid %#x\n", QUP1_SID);
++			return false;
++		}
++		touch_wr(g, 0xc00 + 4 * (unsigned)f2, (0u << 16) | cb);
++		touch_wr(g, 0x800 + 4 * (unsigned)f2, (1u << 31) | QUP1_SID);
++		printf("SWEET GPI: smr%d=%#x s2cr=%#x (QUP1 wrapper data path)\n", f2,
++		    touch_rd(g, 0x800 + 4 * (unsigned)f2), touch_rd(g, 0xc00 + 4 * (unsigned)f2));
 +		printf("SWEET GPI: cb%u quiet 50 ms; IOVA %#x -> %#llx (pt %#llx)\n",
 +		    cb, GPI_IOVA, st.dma_pa, st.pt_pa);
 +		printf("SWEET GPI: cb%u SCTLR=%#x CBAR=%#x TCR=%#x TTBR0=%08x%08x smr%u=%#x s2cr=%#x\n",
@@ -805,45 +835,6 @@ index 28da98f..e8213db 100644
 +	clean_dcache64((addr64_t)(st.dma_pa + base), GPI_CH_LEN, TRUE);
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	gpi_wr(GPI_CH_DB(st.gpii, k), (uint32_t)(st.dma_dev + base + st.ch_wp[k]));
-+}
-+
-+/*
-+ * DMA-only self test: one NOP TRE (type 0x01, IEOT) on the TX channel. The
-+ * GPI fetches it from RAM and writes a completion event back, without
-+ * driving the serial engine at all. diag 2026-12-21 (touch9b): with the
-+ * SN6/SN0/SH0 bus vote in place the first I2C transfer still took the SoC
-+ * to 900E right after the doorbell. This splits "GPI DMA kills it" from
-+ * "the I2C engine / bus side kills it". No GPI register reads while waiting.
-+ */
-+static bool
-+gpi_nop_test(void)
-+{
-+	GPI_TRACE("SWEET GPI: nop: queue NOP TRE on ch0 (wp %#x)\n", st.ch_wp[0]);
-+	gpi_put_tre(0, 0, 0, 0, (0x01u << 16) | (1u << 9));
-+	clean_dcache64((addr64_t)(st.dma_pa + GPI_EV_OFF), GPI_EV_LEN, TRUE);
-+	gpi_ring_db(0);
-+	GPI_TRACE("SWEET GPI: nop: rung; watching RAM\n");
-+	for (unsigned i = 0; i < 100; ++i) {
-+		flush_dcache64((addr64_t)(st.dma_pa + GPI_EV_OFF), GPI_EV_LEN, TRUE);
-+		volatile uint32_t *e = (volatile uint32_t *)(st.dma + GPI_EV_OFF + st.ev_rp);
-+		if (e[0] | e[1] | e[2] | e[3]) {
-+			GPI_TRACE("SWEET GPI: nop: event after %u polls: %08x %08x %08x %08x\n", i,
-+			    e[0], e[1], e[2], e[3]);
-+			e[0] = 0;
-+			e[1] = 0;
-+			e[2] = 0;
-+			e[3] = 0;
-+			clean_dcache64((addr64_t)(st.dma_pa + GPI_EV_OFF + st.ev_rp), 16, TRUE);
-+			st.ev_rp = (st.ev_rp + 16u) & (GPI_EV_LEN - 1u);
-+			st.ev_wp = (st.ev_wp + 16u) & (GPI_EV_LEN - 1u);
-+			gpi_ev_db();
-+			GPI_TRACE("SWEET GPI: nop: DMA path OK; now the I2C transfer\n");
-+			return true;
-+		}
-+		delay(500);
-+	}
-+	printf("SWEET GPI: nop: no event in RAM after 50 ms; GPII silent, touch stopped\n");
-+	return false;
 +}
 +
 +/* Recover both channels after an error/timeout (gpi_terminate_all). */
@@ -1067,7 +1058,7 @@ index 28da98f..e8213db 100644
  		return EIO;
  	}
  	if (!touch_wait_clear(st.se, SE_STATUS, 1u)) {
-@@ -247,11 +1028,14 @@ touch_msg_run(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx,
+@@ -247,11 +1019,14 @@ touch_msg_run(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx,
  			break;
  		}
  		if (nt && !st.sent && (irq & SE_TX_WM_IRQ)) {
@@ -1086,7 +1077,7 @@ index 28da98f..e8213db 100644
  			st.sent = nt;
  			touch_wr(st.se, SE_TX_WM, 0);
  		}
-@@ -294,7 +1078,8 @@ touch_msg(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx,
+@@ -294,7 +1069,8 @@ touch_msg(uint8_t addr, const uint8_t *tx, unsigned nt, uint8_t *rx,
  {
  	st.irq_status = st.irq_last = 0;
  	st.sent = st.got = 0;
@@ -1096,7 +1087,7 @@ index 28da98f..e8213db 100644
  	if (st.probing) {
  		printf("SWEET TOUCH: probe xfer addr=%#x %s len=%u stretch=%u err=%d irq=%#x seen=%#x tx=%u rx=%u status=%#x\n",
  		    addr, nr ? "read" : "write", nr ? nr : nt, stretch ? 1u : 0u,
-@@ -308,6 +1093,14 @@ static int
+@@ -308,6 +1084,14 @@ static int
  touch_read(uint8_t addr, uint16_t reg, bool wide, uint8_t *buf, unsigned len)
  {
  	uint8_t ptr[2] = {(uint8_t)(reg >> 8), (uint8_t)reg};
@@ -1111,7 +1102,7 @@ index 28da98f..e8213db 100644
  	int err = touch_msg(addr, wide ? ptr : ptr + 1, wide ? 2u : 1u,
  	    NULL, 0, true);
  	if (err) {
-@@ -327,7 +1120,7 @@ touch_goodix_ack(void)
+@@ -327,7 +1111,7 @@ touch_goodix_ack(void)
  /* Raw read only: 0x8240 is the vendor's generic/older VERSION candidate,
   * not a second accepted GT9896 identity. Never try a four-byte Berlin pointer:
   * on this 16-bit IC the extra bytes would be register data writes. */
@@ -1120,7 +1111,7 @@ index 28da98f..e8213db 100644
  touch_probe_info(uint16_t reg, uint8_t *buf)
  {
  	memset(buf, 0xa5, 32);
-@@ -487,6 +1280,117 @@ touch_focaltech(void)
+@@ -487,6 +1271,117 @@ touch_focaltech(void)
  	return 0;
  }
  
@@ -1238,7 +1229,7 @@ index 28da98f..e8213db 100644
  static bool
  touch_se_init(void)
  {
-@@ -495,6 +1399,32 @@ touch_se_init(void)
+@@ -495,6 +1390,32 @@ touch_se_init(void)
  	printf("SWEET TOUCH: se7 fw=%#x proto=%u status=%#x tx=%#x rx=%#x ios=%#x\n",
  	    fw, (fw >> 8) & 0xffu, touch_rd(st.se, SE_STATUS), tx, rx,
  	    touch_rd(st.se, 0x908));
@@ -1265,13 +1256,13 @@ index 28da98f..e8213db 100644
 +			printf("SWEET TOUCH: no bus vote; not starting GPI DMA\n");
 +			return false;
 +		}
-+		st.gsi = gpi_init() && gpi_nop_test();
++		st.gsi = gpi_init();
 +		return st.gsi;
 +	}
  	if (((fw >> 8) & 0xffu) != 3u || (touch_rd(st.se, 0x64) & 1u) ||
  	    ((tx >> 24) & 0x3fu) != 32u || ((rx >> 24) & 0x3fu) != 32u ||
  	    ((tx >> 16) & 0x3fu) < 2u || ((rx >> 16) & 0x3fu) < 2u) {
-@@ -515,7 +1445,7 @@ touch_se_init(void)
+@@ -515,7 +1436,7 @@ touch_se_init(void)
  	touch_wr(st.se, 0xe30, touch_rd(st.se, 0xe30) | 0x0fu);
  	touch_wr(st.se, 0x24, 0x7f);
  	touch_wr(st.se, 0x20, 1);
@@ -1280,7 +1271,7 @@ index 28da98f..e8213db 100644
  	touch_wr(st.se, SE_MCLK, (7u << 4) | 1u);
  	touch_wr(st.se, SE_SCL, (10u << 20) | (11u << 10) | 26u); /* 100 kHz */
  	/* Linux 8-bit I2C packing: MSB on the wire, LSB byte first in FIFO. */
-@@ -558,9 +1488,9 @@ touch_thread(void *arg, wait_result_t result)
+@@ -558,9 +1479,9 @@ touch_thread(void *arg, wait_result_t result)
  	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
  	printf("SWEET TOUCH: starting in %u s\n", delay_s);
  	touch_wait(delay_s * 1000u);
@@ -1292,7 +1283,7 @@ index 28da98f..e8213db 100644
  	st.se = ml_io_map(TOUCH_SE_PA, 0x4000);
  	if (!st.gcc || !st.gpio || !st.se) {
  		printf("SWEET TOUCH: MMIO mapping failed\n");
-@@ -569,53 +1499,48 @@ touch_thread(void *arg, wait_result_t result)
+@@ -569,53 +1490,48 @@ touch_thread(void *arg, wait_result_t result)
  	if (!touch_clocks() || !touch_se_init()) {
  		goto out;
  	}
@@ -1380,7 +1371,7 @@ index 28da98f..e8213db 100644
  			if (err) {
  				if ((errors++ % 100u) == 0) {
  					printf("SWEET TOUCH: report err=%d irq=%#x\n", err, st.irq_status);
-@@ -638,7 +1563,7 @@ out:
+@@ -638,7 +1554,7 @@ out:
  void
  sweet_touch_init(void)
  {
