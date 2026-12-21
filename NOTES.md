@@ -9,8 +9,9 @@
   SID 0x4c3, GPII interrupt mode (INTSET=1, MSI_BASE=0, sources masked), RPMh BCM vote
   SN6/SN0/SH0, event polling in RAM. 900E causes are read from a QPST/Sahara RAM dump
   (OCIMEM TZ log; that is how the A2NOC error on IOVA 0x102000 / SID 0x4c3 was found).
-- Last device result (touch11): no crash, GPI transfers complete with code 16 / 0 bytes = no ACK;
-  touch reset GPIO21 was low. Commit b497e9e adds the vendor reset pulse (untested, touch12).
+- touch12 (reset pulse, b497e9e): I2C works, ICID 0x83112aff read back; touch firmware not
+  running (fw-state 0, all-zero event, event reads time out). Next: vendor power_on_init/sense_on
+  and wait for the 0x100072c0 = 0x72c0 reload flag (touch13, building).
 - Builds: `gh workflow run xnu.yml --ref fp4 -f runner=macos-15` (arm64 queue is often full) or
   `-f runner=macos-15-intel`; or on a Mac: `tools/build-local.sh --to <dir>`.
 
