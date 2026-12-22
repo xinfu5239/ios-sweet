@@ -67,7 +67,13 @@ jobs:
             HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 HOMEBREW_NO_INSTALL_CLEANUP=1
           missing=""
           for f in jq cmake ninja; do command -v "$f" >/dev/null || missing="$missing $f"; done
-          brew list --formula bash >/dev/null 2>&1 || missing="$missing bash"
+          # Modern bash only where Homebrew has bottles (arm64). On Intel it is
+          # a long source build; build.sh uses no bash 4+ syntax, so the
+          # system /bin/bash 3.2 does (checked at DXB_SHA).
+          if [ "$(uname -m)" = arm64 ]; then
+            brew list --formula bash >/dev/null 2>&1 || missing="$missing bash"
+          fi
+          echo "missing:${missing:- none}"
           if [ -n "$missing" ]; then brew install $missing; fi
           if ! command -v gum >/dev/null; then
             printf '#!/bin/sh\necho "gum stub: $*" >&2\nexit 0\n' | sudo tee /usr/local/bin/gum >/dev/null
