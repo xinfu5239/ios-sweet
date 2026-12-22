@@ -194,7 +194,7 @@ index 4da50d8..c66b0e4 100644
 +}
  #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
-index 28da98f..37f4d05 100644
+index 28da98f..0b54ec7 100644
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
 @@ -13,25 +13,43 @@
@@ -249,7 +249,7 @@ index 28da98f..37f4d05 100644
  	vm_offset_t se, gcc, gpio;
  	bool started, dead, probing;
  	int kind, irq_hint;
-+	uint32_t clk_sel, hx_zero, hx_bad, hx_good;
++	uint32_t clk_sel, hx_zero, hx_bad, hx_good, hx_int_low;
 +	/* GPI DMA (SE in GSI-only mode) */
 +	bool gsi;
 +	vm_offset_t gpi, dma;
@@ -1119,7 +1119,7 @@ index 28da98f..37f4d05 100644
  touch_probe_info(uint16_t reg, uint8_t *buf)
  {
  	memset(buf, 0xa5, 32);
-@@ -487,6 +1279,147 @@ touch_focaltech(void)
+@@ -487,6 +1279,154 @@ touch_focaltech(void)
  	return 0;
  }
  
@@ -1231,6 +1231,13 @@ index 28da98f..37f4d05 100644
 +		sum += buf[i];
 +		nonzero += buf[i] != 0;
 +	}
++	bool int_low = !(touch_rd(st.gpio, TOUCH_GPIO_IO(TOUCH_GPIO_INT)) & 1u);
++	st.hx_int_low += int_low;
++	if (((st.hx_zero + st.hx_good + st.hx_bad) % 500u) == 0) {
++		/* ~every 5 s at 10 ms polling: is the firmware producing anything? */
++		printf("SWEET TOUCH: stats zero=%u good=%u bad=%u int-low=%u\n",
++		    st.hx_zero, st.hx_good, st.hx_bad, st.hx_int_low);
++	}
 +	if (!nonzero) {
 +		if (st.hx_zero++ == 0) {
 +			printf("SWEET TOUCH: first all-zero event (firmware not reporting?)\n");
@@ -1267,7 +1274,7 @@ index 28da98f..37f4d05 100644
  static bool
  touch_se_init(void)
  {
-@@ -495,6 +1428,32 @@ touch_se_init(void)
+@@ -495,6 +1435,32 @@ touch_se_init(void)
  	printf("SWEET TOUCH: se7 fw=%#x proto=%u status=%#x tx=%#x rx=%#x ios=%#x\n",
  	    fw, (fw >> 8) & 0xffu, touch_rd(st.se, SE_STATUS), tx, rx,
  	    touch_rd(st.se, 0x908));
@@ -1300,7 +1307,7 @@ index 28da98f..37f4d05 100644
  	if (((fw >> 8) & 0xffu) != 3u || (touch_rd(st.se, 0x64) & 1u) ||
  	    ((tx >> 24) & 0x3fu) != 32u || ((rx >> 24) & 0x3fu) != 32u ||
  	    ((tx >> 16) & 0x3fu) < 2u || ((rx >> 16) & 0x3fu) < 2u) {
-@@ -515,7 +1474,7 @@ touch_se_init(void)
+@@ -515,7 +1481,7 @@ touch_se_init(void)
  	touch_wr(st.se, 0xe30, touch_rd(st.se, 0xe30) | 0x0fu);
  	touch_wr(st.se, 0x24, 0x7f);
  	touch_wr(st.se, 0x20, 1);
@@ -1309,7 +1316,7 @@ index 28da98f..37f4d05 100644
  	touch_wr(st.se, SE_MCLK, (7u << 4) | 1u);
  	touch_wr(st.se, SE_SCL, (10u << 20) | (11u << 10) | 26u); /* 100 kHz */
  	/* Linux 8-bit I2C packing: MSB on the wire, LSB byte first in FIFO. */
-@@ -558,9 +1517,9 @@ touch_thread(void *arg, wait_result_t result)
+@@ -558,9 +1524,9 @@ touch_thread(void *arg, wait_result_t result)
  	(void)PE_parse_boot_argn("sweettouchdelay", &delay_s, sizeof(delay_s));
  	printf("SWEET TOUCH: starting in %u s\n", delay_s);
  	touch_wait(delay_s * 1000u);
@@ -1321,7 +1328,7 @@ index 28da98f..37f4d05 100644
  	st.se = ml_io_map(TOUCH_SE_PA, 0x4000);
  	if (!st.gcc || !st.gpio || !st.se) {
  		printf("SWEET TOUCH: MMIO mapping failed\n");
-@@ -569,53 +1528,106 @@ touch_thread(void *arg, wait_result_t result)
+@@ -569,53 +1535,117 @@ touch_thread(void *arg, wait_result_t result)
  	if (!touch_clocks() || !touch_se_init()) {
  		goto out;
  	}
@@ -1445,6 +1452,17 @@ index 28da98f..37f4d05 100644
 +		int ce = hx_ahb_read32(0x900000a8, &chk);        /* fw_addr_chk_fw_status */
 +		printf("SWEET TOUCH: fw %s after %u ms: ver err=%d %#x state err=%d %#x status err=%d %#x\n",
 +		    flag == 0x72c0u ? "reloaded" : "NOT reloaded", waited, ve, ver, se, fst, ce, chk);
++		/*
++		 * diag 2026-12-22 (touch14): reads now complete, but every event
++		 * stack stayed all zero, also with a finger down. Fairphone's
++		 * hxchipset does himax_AlgOnoff_write(1) at init and on every
++		 * resume (Android dmesg: "alg_enable = 1"): password 0xa55aa55a
++		 * at 0x1000748c turns the touch algorithm on.
++		 */
++		uint32_t alg = 0;
++		int ae = hx_ahb_write32(0x1000748c, 0xa55aa55au);
++		int ar = hx_ahb_read32(0x1000748c, &alg);
++		printf("SWEET TOUCH: algorithm on: write err=%d, readback err=%d %#x\n", ae, ar, alg);
 +	}
 +	uint8_t first[HX_EVENT_LEN];
 +	int ee = hx_read_event(first);
@@ -1467,7 +1485,7 @@ index 28da98f..37f4d05 100644
  			if (err) {
  				if ((errors++ % 100u) == 0) {
  					printf("SWEET TOUCH: report err=%d irq=%#x\n", err, st.irq_status);
-@@ -638,7 +1650,7 @@ out:
+@@ -638,7 +1668,7 @@ out:
  void
  sweet_touch_init(void)
  {
