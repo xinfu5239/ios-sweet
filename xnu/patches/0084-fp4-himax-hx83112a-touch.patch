@@ -194,7 +194,7 @@ index 4da50d8..c66b0e4 100644
 +}
  #endif /* ARM64_BOARD_CONFIG_SWEET */
 diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
-index 28da98f..0b54ec7 100644
+index 28da98f..43039c2 100644
 --- a/bsd/dev/sweet_touch.c
 +++ b/bsd/dev/sweet_touch.c
 @@ -13,25 +13,43 @@
@@ -649,7 +649,7 @@ index 28da98f..0b54ec7 100644
 + * seconds later (a bus error taken by TZ?). The framebuffer is refreshed at
 + * sweetfb_hz, so wait after each trace line to get it on screen first.
 + */
-+#define GPI_TRACE_XFERS 4u
++#define GPI_TRACE_XFERS 0u /* step trace off now that touch works (was 4: 150 ms pause per line) */
 +#define GPI_TRACE(...) do { if (st.gpi_xfers <= GPI_TRACE_XFERS) { printf(__VA_ARGS__); delay(150000); } } while (0)
 +
 +static bool
@@ -1494,3 +1494,16 @@ index 28da98f..0b54ec7 100644
  	thread_t thread;
  	if (st.started) {
  		return;
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 6c56b30..7571997 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -473,7 +473,7 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	}
+ 	if (!was && down) {
+ 		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > 1079 - SWEET_TOUCH_EDGE_PX ||
+-		    y < SWEET_TOUCH_EDGE_PX || y > 2399 - SWEET_TOUCH_EDGE_PX;
++		    y < SWEET_TOUCH_EDGE_PX || y > 2339 - SWEET_TOUCH_EDGE_PX; /* FP4: 2340 rows (sweet had 2400) */
+ 	}
+ 
+ 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);
