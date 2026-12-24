@@ -9,9 +9,8 @@
   SID 0x4c3, GPII interrupt mode (INTSET=1, MSI_BASE=0, sources masked), RPMh BCM vote
   SN6/SN0/SH0, event polling in RAM. 900E causes are read from a QPST/Sahara RAM dump
   (OCIMEM TZ log; that is how the A2NOC error on IOVA 0x102000 / SID 0x4c3 was found).
-- touch12 (reset pulse, b497e9e): I2C works, ICID 0x83112aff read back; touch firmware not
-  running (fw-state 0, all-zero event, event reads time out). Next: vendor power_on_init/sense_on
-  and wait for the 0x100072c0 = 0x72c0 reload flag (touch13, building).
+- 2026-12-24 touch15 (commit cfda604, CI run 50984780555): TOUCH WORKS in iOS (unlock, Home
+  Screen, Settings). Next: clean up debug traces, IRQ-driven reports, resume handling.
 - Builds: `gh workflow run xnu.yml --ref fp4 -f runner=macos-15` (arm64 queue is often full) or
   `-f runner=macos-15-intel`; or on a Mac: `tools/build-local.sh --to <dir>`.
 
