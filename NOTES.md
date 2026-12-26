@@ -15,6 +15,10 @@
   Next: display scanout straight from the iOS surface (no 10 MB memcpy per frame), IRQ touch,
   resume handling; later haptics (AW8695), then DSP boot (needed for both audio and Wi-Fi).
   Patch 0086 (in test): direct scanout + AW8695 boot buzz, see docs/FP4.md.
+  Kernel download: the artifact blob host is blocked from the agent workspace; run
+  `gh workflow run kernel-to-branch.yml --ref fp4 -f run_id=<xnu run>` then `git fetch origin kernel-<run>`.
+  That branch holds ONLY kernel.development.sweet + SHA256SUMS (user approved 2026-12-26). Never push
+  dmesg/irq dumps, DTB/ADT, boot images or anything with the phone serial/MAC (repo is public).
 - Builds: `gh workflow run xnu.yml --ref fp4 -f runner=macos-15` (arm64 queue is often full) or
   `-f runner=macos-15-intel`; or on a Mac: `tools/build-local.sh --to <dir>`.
 
