@@ -12,7 +12,7 @@ index fd647ab..71702c8 100644
  bsd/dev/mem.c				standard
 diff --git a/bsd/dev/sweet_scanout.c b/bsd/dev/sweet_scanout.c
 new file mode 100644
-index 0000000..c97501a
+index 0000000..d1bb4ba
 --- /dev/null
 +++ b/bsd/dev/sweet_scanout.c
 @@ -0,0 +1,644 @@
@@ -54,7 +54,7 @@ index 0000000..c97501a
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 +extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 +extern boolean_t pmap_valid_page(ppnum_t pn);
-+extern vm_map_address_t phystokv(pmap_paddr_t pa);
++extern vm_map_address_t phystokv(uint64_t pa);
 +
 +int sweet_scanout_probe(uint64_t fb_pa, uint32_t w, uint32_t h, uint32_t stride);
 +int sweet_scanout_map(unsigned slot, const uint64_t *seg_pa, const uint64_t *seg_len,
@@ -143,7 +143,7 @@ index 0000000..c97501a
 +{
 +	if (pmap_valid_page((ppnum_t)atop_64(pa))) {
 +		*cached = true;
-+		return (volatile uint64_t *)phystokv((pmap_paddr_t)pa);
++		return (volatile uint64_t *)phystokv(pa);
 +	}
 +	*cached = false;
 +	vm_offset_t v = ml_io_map((vm_offset_t)trunc_page_64(pa), PAGE_SIZE);
@@ -522,14 +522,14 @@ index 0000000..c97501a
 +	if (slot >= SO_SLOTS) {
 +		return EINVAL;
 +	}
-+	uint64_t total = 0;
++	uint64_t bytes = 0;
 +	for (unsigned i = 0; i < nseg; ++i) {
 +		if ((seg_pa[i] | seg_len[i]) & 0xfffu || seg_pa[i] + seg_len[i] > so.pa_limit) {
 +			return EINVAL;
 +		}
-+		total += seg_len[i];
++		bytes += seg_len[i];
 +	}
-+	if (total > SO_WIN) {
++	if (bytes > SO_WIN) {
 +		return E2BIG;
 +	}
 +	volatile uint64_t *l3 = (volatile uint64_t *)(so.tbl + 0x1000u * (1u + slot * SO_L3_PER_WIN));
