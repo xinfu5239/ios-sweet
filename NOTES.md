@@ -14,6 +14,7 @@
   work; patch 0085 cpufreq: big cores were at 300 MHz, now 2208 (little 1516 -> 1804); UI snappier.
   Next: display scanout straight from the iOS surface (no 10 MB memcpy per frame), IRQ touch,
   resume handling; later haptics (AW8695), then DSP boot (needed for both audio and Wi-Fi).
+  Patch 0086 (in test): direct scanout + AW8695 boot buzz, see docs/FP4.md.
 - Builds: `gh workflow run xnu.yml --ref fp4 -f runner=macos-15` (arm64 queue is often full) or
   `-f runner=macos-15-intel`; or on a Mac: `tools/build-local.sh --to <dir>`.
 
