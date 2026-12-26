@@ -1,0 +1,139 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 6630131..fd647ab 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -109,6 +109,7 @@ bsd/dev/sweet_sample.c			standard
+ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/sweet_rpmh.c			standard
++bsd/dev/sweet_cpufreq.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/mem.c				standard
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+new file mode 100644
+index 0000000..e5a29ab
+--- /dev/null
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -0,0 +1,100 @@
++/*
++ * FP4 (SM7225) CPU frequency: the SoC's cpufreq-hw (OSM) block picks the
++ * clock of each CPU cluster from a lookup table that the boot firmware filled
++ * in; the OS only writes the wanted table index. Nothing in XNU did that, so
++ * the clusters ran at whatever level ABL left them at. Same register layout
++ * as Linux drivers/cpufreq/qcom-cpufreq-hw.c (qcom_soc_data, v1):
++ *   0x000 enable, 0x110 + 32*i LUT row i, 0x920 perf state (index).
++ * Live DT: qcom,cpufreq-hw reg 0x18323000 (domain 0: CPU0-5, Kryo 570 Silver)
++ * and 0x18325800 (domain 1: CPU6-7, Kryo 570 Gold). Thermal limiting (LMh)
++ * stays in hardware. Boot-arg sweetcpufreq=0 only reports, default = top.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++void sweet_cpufreq_init(void);
++
++#define CF_ENABLE       0x000u
++#define CF_LUT          0x110u
++#define CF_LUT_ROW      32u
++#define CF_LUT_MAX      40u
++#define CF_PERF_STATE   0x920u
++#define CF_XO_KHZ       19200u
++#define CF_ALT_KHZ      300000u    /* GPLL0 600 MHz / 2 (CLK_HW_DIV) */
++
++static uint32_t
++cf_rd(vm_offset_t b, uint32_t off)
++{
++	return *(volatile uint32_t *)(b + off);
++}
++
++static void
++cf_wr(vm_offset_t b, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(b + off) = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static uint32_t
++cf_khz(uint32_t row)
++{
++	uint32_t src = (row >> 30) & 3u, lval = row & 0xffu;
++	return src ? lval * CF_XO_KHZ : CF_ALT_KHZ;
++}
++
++static void
++cf_domain(unsigned d, vm_offset_t pa, unsigned mode)
++{
++	vm_offset_t b = ml_io_map(pa, 0x1000);
++	if (!b) {
++		printf("SWEET CPUFREQ: dom%u map failed\n", d);
++		return;
++	}
++	uint32_t en = cf_rd(b, CF_ENABLE);
++	unsigned n = 0, top = 0;
++	uint32_t prev = 0, khz[CF_LUT_MAX];
++	char line[256];
++	int used = 0;
++	for (unsigned i = 0; i < CF_LUT_MAX; ++i) {
++		uint32_t row = cf_rd(b, CF_LUT + i * CF_LUT_ROW);
++		uint32_t f = cf_khz(row);
++		if (i && f == prev) {
++			break;          /* the table ends with a repeated row */
++		}
++		khz[n++] = f;
++		prev = f;
++		if (used < (int)sizeof(line) - 12) {
++			used += snprintf(line + used, sizeof(line) - used, " %u", f / 1000u);
++		}
++	}
++	top = n ? n - 1 : 0;
++	uint32_t cur = cf_rd(b, CF_PERF_STATE) & 0xffu;
++	printf("SWEET CPUFREQ: dom%u enable=%#x levels=%u MHz:%s\n", d, en, n, line);
++	printf("SWEET CPUFREQ: dom%u now index %u = %u MHz\n", d, cur,
++	    cur < n ? khz[cur] / 1000u : 0u);
++	if (!(en & 1u) || n == 0 || mode == 0) {
++		printf("SWEET CPUFREQ: dom%u left as is (%s)\n", d,
++		    !(en & 1u) ? "block disabled" : mode == 0 ? "sweetcpufreq=0" : "empty table");
++		return;
++	}
++	cf_wr(b, CF_PERF_STATE, top);
++	delay(1000);
++	uint32_t now = cf_rd(b, CF_PERF_STATE) & 0xffu;
++	printf("SWEET CPUFREQ: dom%u set index %u = %u MHz (readback %u)\n", d, top,
++	    khz[top] / 1000u, now);
++}
++
++void
++sweet_cpufreq_init(void)
++{
++	unsigned mode = 1;
++	PE_parse_boot_argn("sweetcpufreq", &mode, sizeof(mode));
++	cf_domain(0, 0x18323000, mode);
++	cf_domain(1, 0x18325800, mode);
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 6b926fe..fd20fc8 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -51,6 +51,7 @@ extern int hz;
+ static void sweet_log_start(void);
+ extern void sweet_sample_start(void);
+ extern void sweet_keys_init(void);
++extern void sweet_cpufreq_init(void);
+ extern void sweet_touch_init(void);
+ extern void sweet_usb_probe(void);
+ 
+@@ -656,6 +657,8 @@ sweet_ufs_init(void)
+ 	    su.writable ? "read-write" : "read-only", su.dma_pa);
+ 	sweet_log_start();
+ 	sweet_sample_start();
++	/* FP4: run the CPU clusters at their top table level (sweet_cpufreq.c). */
++	sweet_cpufreq_init();
+ 	/* Input drivers (HID services in iokit/Kernel/arm/hid/SweetHID.cpp). */
+ 	sweet_keys_init();
+ 	sweet_touch_init();
