@@ -10,3 +10,13 @@ xnu/out-*/
 __pycache__/
 # tools/build-local.sh cache (xnu clone, KDK libs, build tree)
 .local-build/
+# never commit device-derived files (serial numbers, MAC, partition UUIDs)
+dmesg*
+demesg*
+irq*.txt
+*.dtb
+*.dtbo
+*.adt
+*.img
+*.mbn
+Port_COM*/
