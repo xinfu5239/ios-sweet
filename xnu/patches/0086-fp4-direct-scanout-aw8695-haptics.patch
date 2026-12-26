@@ -1,0 +1,1468 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index fd647ab..71702c8 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -110,6 +110,7 @@ bsd/dev/sweet_keys.c			standard
+ bsd/dev/sweet_touch.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_cpufreq.c			standard
++bsd/dev/sweet_scanout.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/mem.c				standard
+diff --git a/bsd/dev/sweet_scanout.c b/bsd/dev/sweet_scanout.c
+new file mode 100644
+index 0000000..c97501a
+--- /dev/null
++++ b/bsd/dev/sweet_scanout.c
+@@ -0,0 +1,644 @@
++/*
++ * FP4 (SM7225) direct display scanout: point the display controller's
++ * source pipe at the IOSurface that CoreAnimation just rendered, instead of
++ * copying 10 MB per frame into the ABL's continuous-splash framebuffer.
++ *
++ * ABL leaves the DPU (MDSS 6.x, live DT qcom,sde-kms @ 0xae00000) running in
++ * video mode: one source pipe (SSPP) fetches the splash buffer through the
++ * apps SMMU (MDP stream 0x800, DT smmu_sde_unsec iommus <0x800 0x2>) and the
++ * panel refreshes from it at 60 Hz by itself. A flip is three double-
++ * buffered pipe registers (SRC0 address, stride, source x/y) plus a CTL
++ * flush, which the hardware latches at the next vsync.
++ *
++ * The pipe fetches device (IO virtual) addresses. If ABL's MDP context bank
++ * translates (stage 1 on), surfaces are mapped into a window of IOVAs that
++ * nothing used: our own L2/L3 tables hung into an empty slot of ABL's table,
++ * 4K pages copied with the attributes of ABL's own framebuffer mapping, so
++ * surfaces need not be physically contiguous. If the stream is untranslated,
++ * device address = physical address and a surface must be contiguous.
++ *
++ * Register offsets: downstream sde (live DT sde-sspp-off/sde-ctl-off) and
++ * Linux drivers/gpu/drm/msm/disp/dpu1 (dpu_hw_sspp.c, dpu_hw_ctl.c).
++ * Everything is checked against what ABL programmed before anything is
++ * written; any mismatch leaves the display alone (copy path stays).
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern boolean_t pmap_valid_page(ppnum_t pn);
++extern vm_map_address_t phystokv(pmap_paddr_t pa);
++
++int sweet_scanout_probe(uint64_t fb_pa, uint32_t w, uint32_t h, uint32_t stride);
++int sweet_scanout_map(unsigned slot, const uint64_t *seg_pa, const uint64_t *seg_len,
++    unsigned nseg, uint64_t *dev_out);
++void sweet_scanout_unmap(unsigned slot);
++int sweet_scanout_flip(uint64_t dev, uint32_t stride, uint32_t img_w, uint32_t img_h,
++    uint32_t sx, uint32_t sy);
++void sweet_scanout_restore(void);
++void sweet_scanout_panic(void);
++void sweet_scanout_clean(uint64_t pa, uint64_t len);
++unsigned sweet_scanout_slots(void);
++int sweet_scanout_pending(void);
++int sweet_scanout_iommu(void);
++
++#define DPU_PA            0x0ae00000u
++#define DPU_SIZE          0x88000u
++#define SSPP_SRC_SIZE     0x00u
++#define SSPP_SRC_IMG      0x04u
++#define SSPP_SRC_XY       0x08u
++#define SSPP_OUT_SIZE     0x0cu
++#define SSPP_OUT_XY       0x10u
++#define SSPP_SRC0         0x14u
++#define SSPP_SRC1         0x18u
++#define SSPP_STRIDE0      0x24u
++#define SSPP_FORMAT       0x30u
++#define SSPP_UNPACK       0x34u
++#define SSPP_OP_MODE      0x38u
++#define SSPP_SW_STATUS    0x70u
++#define CTL_LAYER(i)      (4u * (i))
++#define CTL_TOP           0x14u
++#define CTL_FLUSH         0x18u
++#define CTL_INTF_ACTIVE   0xf4u
++#define CTL_FETCH_ACTIVE  0xfcu
++#define CTL_FLUSH_CTL     (1u << 17)
++
++#define SMMU_PA           0x15000000u
++#define MDP_SID           0x800u
++
++#define SO_SLOTS          6u
++#define SO_WIN            0x1000000ull           /* 16 MB of IOVA per surface */
++#define SO_L3_PER_WIN     8u                     /* 2 MB per L3 table */
++#define SO_SPAN           (SO_SLOTS * SO_WIN)
++#define SO_L2_RUN         (SO_SLOTS * SO_L3_PER_WIN)
++#define SO_TBL_BYTES      0x34000u               /* 1 L2 + 48 L3, 4K each, 16K-rounded */
++
++static const uint32_t dpu_sspp_off[4] = {0x5000u, 0x25000u, 0x27000u, 0x29000u};
++static const uint32_t dpu_sspp_flush[4] = {1u << 0, 1u << 11, 1u << 12, 1u << 24};
++static const char *const dpu_sspp_name[4] = {"vig0", "dma0", "dma1", "dma2"};
++static const uint32_t dpu_ctl_off[4] = {0x2000u, 0x2200u, 0x2400u, 0x2600u};
++
++static struct {
++	bool ok, iommu, flipped, img_used;
++	vm_offset_t dpu, pipe, ctl, smmu, gr1, cb;
++	unsigned pipe_idx, ctl_idx, cbn;
++	uint32_t flush;
++	uint32_t save_src0, save_xy, save_stride, save_img;
++	uint64_t fb_pa;
++	uint32_t fb_w, fb_h;
++	uint64_t win_base;
++	vm_offset_t tbl;                 /* our L2 (page 0) + L3 tables (pages 1..48) */
++	uint64_t tbl_pa;
++	uint64_t leaf_attr;
++	uint64_t pa_limit;
++	uint32_t faults;
++} so;
++
++static uint32_t
++so_rd(vm_offset_t b, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(b + off);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++so_wr(vm_offset_t b, uint32_t off, uint32_t v)
++{
++	__asm__ volatile ("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(b + off) = v;
++	__asm__ volatile ("dsb osh" ::: "memory");
++}
++
++/* A 4K translation table in RAM: XNU's physmap if XNU owns it, else uncached. */
++static volatile uint64_t *
++pt_map(uint64_t pa, bool *cached)
++{
++	if (pmap_valid_page((ppnum_t)atop_64(pa))) {
++		*cached = true;
++		return (volatile uint64_t *)phystokv((pmap_paddr_t)pa);
++	}
++	*cached = false;
++	vm_offset_t v = ml_io_map((vm_offset_t)trunc_page_64(pa), PAGE_SIZE);
++	return v ? (volatile uint64_t *)(v + (vm_offset_t)(pa & PAGE_MASK)) : NULL;
++}
++
++static void
++pt_store(volatile uint64_t *t, bool cached, uint64_t t_pa, unsigned idx, uint64_t val)
++{
++	t[idx] = val;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	if (cached) {
++		clean_dcache64((addr64_t)(t_pa + 8u * idx), 8, TRUE);
++	}
++}
++
++static void
++so_tlbi(void)
++{
++	if (!so.cb) {
++		return;
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	so_wr(so.cb, 0x618, 0);                      /* CB_TLBIALL */
++	so_wr(so.cb, 0x7f0, 0);                      /* CB_TLBSYNC */
++	for (unsigned i = 0; i < 1000 && (so_rd(so.cb, 0x7f4) & 1u); ++i) {
++		delay(1);
++	}
++}
++
++#define PT_OA_MASK  0x0000fffffffff000ull
++
++/* Walk a 4K-granule long-descriptor table. Returns leaf descriptor (0 = fault). */
++static uint64_t
++pt_walk(uint64_t ttbr_pa, int start, unsigned va_bits, uint64_t iova, int *level_out)
++{
++	uint64_t t = ttbr_pa;
++	for (int lv = start; lv <= 3; ++lv) {
++		unsigned shift = 12u + 9u * (unsigned)(3 - lv);
++		unsigned bits = (lv == start) ? (va_bits - shift) : 9u;
++		unsigned idx = (unsigned)((iova >> shift) & ((1ull << bits) - 1u));
++		bool c;
++		volatile uint64_t *p = pt_map(t, &c);
++		if (p == NULL) {
++			return 0;
++		}
++		uint64_t d = p[idx];
++		*level_out = lv;
++		if (!(d & 1u)) {
++			return 0;
++		}
++		if (lv == 3 || !(d & 2u)) {
++			return d;           /* page (level 3) or block */
++		}
++		t = d & PT_OA_MASK;
++	}
++	return 0;
++}
++
++static uint64_t
++leaf_pa(uint64_t d, int level, uint64_t iova)
++{
++	unsigned shift = 12u + 9u * (unsigned)(3 - level);
++	uint64_t mask = (1ull << shift) - 1u;
++	return ((d & PT_OA_MASK) & ~mask) | (iova & mask);
++}
++
++/*
++ * Find SO_SPAN bytes of unused IOVA below 4 GiB (the pipe address registers
++ * are 32-bit) and hang our tables there. Only entries that were invalid in
++ * ABL's tables are ever written.
++ */
++static bool
++so_window(uint64_t ttbr, int start, unsigned va_bits)
++{
++	unsigned top_gb = va_bits >= 32 ? 4u : (va_bits > 30 ? (1u << (va_bits - 30)) : 1u);
++	uint64_t l1 = 0;
++	if (start == 0) {
++		bool c;
++		volatile uint64_t *l0 = pt_map(ttbr, &c);
++		if (l0 == NULL || (l0[0] & 3u) != 3u) {
++			printf("SWEET SCANOUT: L0[0] %#llx is not a table\n", l0 ? l0[0] : 0ull);
++			return false;
++		}
++		l1 = l0[0] & PT_OA_MASK;
++	} else if (start == 1) {
++		l1 = ttbr;
++	}
++	for (int g = (int)top_gb - 1; g >= 0; --g) {
++		uint64_t l2 = 0;
++		volatile uint64_t *l1p = NULL;
++		bool l1c = false;
++		if (start <= 1) {
++			l1p = pt_map(l1, &l1c);
++			if (l1p == NULL) {
++				return false;
++			}
++			uint64_t e = l1p[g];
++			if (!(e & 1u)) {
++				/* Whole GiB unused: our own L2 table, window at its top. */
++				volatile uint64_t *ours = (volatile uint64_t *)so.tbl;
++				unsigned first = 512u - SO_L2_RUN;
++				for (unsigned i = 0; i < SO_L2_RUN; ++i) {
++					ours[first + i] = (so.tbl_pa + 0x1000u * (1u + i)) | 3u;
++				}
++				clean_dcache64((addr64_t)so.tbl_pa, SO_TBL_BYTES, TRUE);
++				pt_store(l1p, l1c, l1, (unsigned)g, so.tbl_pa | 3u);
++				so.win_base = ((uint64_t)g << 30) + ((uint64_t)first << 21);
++				printf("SWEET SCANOUT: L1[%d] was empty: own L2 table, window %#llx\n",
++				    g, so.win_base);
++				return true;
++			}
++			if ((e & 3u) != 3u) {
++				continue;           /* 1 GiB block */
++			}
++			l2 = e & PT_OA_MASK;
++		} else {
++			if (g != 0) {
++				continue;
++			}
++			l2 = ttbr;
++		}
++		bool l2c;
++		volatile uint64_t *l2p = pt_map(l2, &l2c);
++		if (l2p == NULL) {
++			return false;
++		}
++		unsigned n2 = start == 2 ? (1u << (va_bits - 21)) : 512u;
++		/* Highest run of SO_L2_RUN invalid entries, 16 MB aligned. */
++		for (int i = (int)(n2 - SO_L2_RUN); i >= 0; i -= (int)SO_L3_PER_WIN) {
++			bool vacant = true;
++			for (unsigned k = 0; k < SO_L2_RUN && vacant; ++k) {
++				vacant = !(l2p[(unsigned)i + k] & 1u);
++			}
++			if (!vacant) {
++				continue;
++			}
++			for (unsigned k = 0; k < SO_L2_RUN; ++k) {
++				pt_store(l2p, l2c, l2, (unsigned)i + k, (so.tbl_pa + 0x1000u * (1u + k)) | 3u);
++			}
++			so.win_base = ((uint64_t)g << 30) + ((uint64_t)(unsigned)i << 21);
++			printf("SWEET SCANOUT: L2 entries %d..%u free in GiB %d: window %#llx\n",
++			    i, (unsigned)i + SO_L2_RUN - 1u, g, so.win_base);
++			return true;
++		}
++	}
++	printf("SWEET SCANOUT: no free IOVA window below 4 GiB\n");
++	return false;
++}
++
++/* The MDP stream's SMMU path. Returns false if we must not touch the display. */
++static bool
++so_smmu(uint32_t src0)
++{
++	vm_offset_t g = ml_io_map(SMMU_PA, 0x100000);
++	if (!g) {
++		return false;
++	}
++	so.smmu = g;
++	uint32_t scr0 = so_rd(g, 0x0), idr0 = so_rd(g, 0x20), idr1 = so_rd(g, 0x24);
++	unsigned nsmr = idr0 & 0xffu, ncb = idr1 & 0xffu;
++	unsigned pgshift = (idr1 & (1u << 31)) ? 16u : 12u;
++	unsigned numpage = 1u << (((idr1 >> 28) & 7u) + 1u);
++	if (((2u * numpage) << pgshift) > 0x100000u) {
++		printf("SWEET SCANOUT: SMMU space %#x larger than mapped\n", (2u * numpage) << pgshift);
++		return false;
++	}
++	if (nsmr > 128) {
++		nsmr = 128;
++	}
++	int hit = -1;
++	for (unsigned i = 0; i < nsmr; ++i) {
++		uint32_t smr = so_rd(g, 0x800 + 4 * i);
++		uint32_t id = smr & 0xffffu, mask = (smr >> 16) & 0x7fffu;
++		if ((smr & (1u << 31)) && ((id ^ MDP_SID) & ~mask & 0xffffu) == 0) {
++			hit = (int)i;
++			break;
++		}
++	}
++	uint64_t fb_dev = src0;
++	if (hit < 0) {
++		printf("SWEET SCANOUT: sid %#x has no SMR (sCR0 %#x): %s\n", MDP_SID, scr0,
++		    (scr0 & (1u << 10)) ? "would fault?!" : "untranslated");
++		if (scr0 & (1u << 10)) {
++			return false;
++		}
++		so.iommu = false;
++		return fb_dev == so.fb_pa;
++	}
++	uint32_t smr = so_rd(g, 0x800 + 4 * (unsigned)hit), s2cr = so_rd(g, 0xc00 + 4 * (unsigned)hit);
++	unsigned type = (s2cr >> 16) & 3u, cb = s2cr & 0xffu;
++	printf("SWEET SCANOUT: sid %#x smr%d %#x s2cr %#x (type %u cb %u)\n",
++	    MDP_SID, hit, smr, s2cr, type, cb);
++	if (type == 1u) {
++		so.iommu = false;
++		return fb_dev == so.fb_pa;
++	}
++	if (type != 0u || cb >= ncb) {
++		return false;
++	}
++	vm_offset_t gr1 = g + (1u << pgshift);
++	vm_offset_t cbp = g + ((vm_offset_t)(numpage + cb) << pgshift);
++	uint32_t sctlr = so_rd(cbp, 0x0), tcr = so_rd(cbp, 0x30), tcr2 = so_rd(cbp, 0x10);
++	uint32_t cbar = so_rd(gr1, 4 * cb), cba2r = so_rd(gr1, 0x800 + 4 * cb);
++	uint64_t ttbr = ((uint64_t)so_rd(cbp, 0x24) << 32) | so_rd(cbp, 0x20);
++	uint32_t fsr = so_rd(cbp, 0x58);
++	printf("SWEET SCANOUT: cb%u SCTLR %#x CBAR %#x CBA2R %#x TCR %#x TCR2 %#x TTBR0 %#llx MAIR0 %#x FSR %#x\n",
++	    cb, sctlr, cbar, cba2r, tcr, tcr2, ttbr, so_rd(cbp, 0x38), fsr);
++	so.cb = cbp;
++	so.gr1 = gr1;
++	so.cbn = cb;
++	if (!(sctlr & 1u)) {
++		so.iommu = false;
++		return fb_dev == so.fb_pa;
++	}
++	if (((cbar >> 16) & 3u) == 0u) {
++		printf("SWEET SCANOUT: cb%u is a stage-2 bank; leaving it\n", cb);
++		return false;
++	}
++	unsigned va_bits;
++	if (cba2r & 1u) {
++		if (((tcr >> 14) & 3u) != 0u) {
++			printf("SWEET SCANOUT: TG0 %u is not 4K\n", (tcr >> 14) & 3u);
++			return false;
++		}
++		va_bits = 64u - (tcr & 0x3fu);
++		static const unsigned pas[6] = {32, 36, 40, 42, 44, 48};
++		unsigned p = tcr2 & 7u;
++		so.pa_limit = 1ull << (p < 6 ? pas[p] : 32);
++	} else {
++		if (!(tcr & (1u << 31))) {
++			printf("SWEET SCANOUT: short-descriptor format\n");
++			return false;
++		}
++		va_bits = 32u - (tcr & 7u);
++		so.pa_limit = 1ull << 40;
++	}
++	if (va_bits < 25 || va_bits > 48) {
++		return false;
++	}
++	unsigned levels = (va_bits - 12u + 8u) / 9u;
++	int start = 4 - (int)levels;
++	uint64_t tt = ttbr & 0x0000fffffffffffeull;
++	int lv = -1;
++	uint64_t leaf = pt_walk(tt, start, va_bits, fb_dev, &lv);
++	uint64_t pa = leaf ? leaf_pa(leaf, lv, fb_dev) : 0;
++	printf("SWEET SCANOUT: va %u bits, start L%d; iova %#llx -> L%d %#llx -> pa %#llx (fb %#llx)\n",
++	    va_bits, start, fb_dev, lv, leaf, pa, so.fb_pa);
++	if (!leaf || pa != so.fb_pa) {
++		return false;
++	}
++	so.leaf_attr = (leaf & ~(PT_OA_MASK | 3ull)) | (1ull << 10);
++	if (kmem_alloc_contig(kernel_map, &so.tbl, SO_TBL_BYTES, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("SWEET SCANOUT: no memory for tables\n");
++		return false;
++	}
++	so.tbl_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)so.tbl));
++	if (!so.tbl_pa) {
++		return false;
++	}
++	clean_dcache64((addr64_t)so.tbl_pa, SO_TBL_BYTES, TRUE);
++	if (!so_window(tt, start, va_bits)) {
++		return false;
++	}
++	so_wr(cbp, 0x58, fsr);                       /* clear old faults (W1C) */
++	so_tlbi();
++	so.iommu = true;
++	printf("SWEET SCANOUT: leaf attrs %#llx, pa limit %#llx, tables at %#llx\n",
++	    so.leaf_attr, so.pa_limit, so.tbl_pa);
++	return true;
++}
++
++int
++sweet_scanout_probe(uint64_t fb_pa, uint32_t w, uint32_t h, uint32_t stride)
++{
++	int on = 1;
++	(void)PE_parse_boot_argn("sweetscanout", &on, sizeof(on));
++	if (!on) {
++		printf("SWEET SCANOUT: off (sweetscanout=0)\n");
++		return ENODEV;
++	}
++	so.fb_pa = fb_pa;
++	so.fb_w = w;
++	so.fb_h = h;
++	so.dpu = ml_io_map(DPU_PA, DPU_SIZE);
++	if (!so.dpu) {
++		return ENOMEM;
++	}
++	printf("SWEET SCANOUT: mdss hw rev %#x, mdp hw rev %#x, fb %#llx %ux%u stride %u\n",
++	    so_rd(so.dpu, 0x0), so_rd(so.dpu, 0x1000), fb_pa, w, h, stride);
++	int pipe = -1;
++	for (unsigned i = 0; i < 4; ++i) {
++		vm_offset_t p = so.dpu + dpu_sspp_off[i];
++		uint32_t size = so_rd(p, SSPP_SRC_SIZE);
++		printf("SWEET SCANOUT: %s size %#x img %#x xy %#x out %#x/%#x src0 %#x stride %#x fmt %#x unpack %#x op %#x\n",
++		    dpu_sspp_name[i], size, so_rd(p, SSPP_SRC_IMG), so_rd(p, SSPP_SRC_XY),
++		    so_rd(p, SSPP_OUT_SIZE), so_rd(p, SSPP_OUT_XY), so_rd(p, SSPP_SRC0),
++		    so_rd(p, SSPP_STRIDE0), so_rd(p, SSPP_FORMAT), so_rd(p, SSPP_UNPACK),
++		    so_rd(p, SSPP_OP_MODE));
++		if (pipe < 0 && size == ((h << 16) | w) && (so_rd(p, SSPP_STRIDE0) & 0xffffu) == stride &&
++		    so_rd(p, SSPP_SRC_XY) == 0) {
++			pipe = (int)i;
++		}
++	}
++	int ctl = -1;
++	uint32_t lm_flush = 0;
++	for (unsigned i = 0; i < 4; ++i) {
++		vm_offset_t c = so.dpu + dpu_ctl_off[i];
++		uint32_t l0 = so_rd(c, CTL_LAYER(0)), l1 = so_rd(c, CTL_LAYER(1));
++		uint32_t intf = so_rd(c, CTL_INTF_ACTIVE);
++		printf("SWEET SCANOUT: ctl%u layer0 %#x layer1 %#x top %#x flush %#x intf %#x fetch %#x\n",
++		    i, l0, l1, so_rd(c, CTL_TOP), so_rd(c, CTL_FLUSH), intf, so_rd(c, CTL_FETCH_ACTIVE));
++		if (ctl < 0 && intf != 0 && (l0 | l1) != 0) {
++			ctl = (int)i;
++			lm_flush = (l0 ? (1u << 6) : 0u) | (l1 ? (1u << 7) : 0u);
++		}
++	}
++	if (pipe < 0 || ctl < 0) {
++		printf("SWEET SCANOUT: no pipe/ctl matches the boot framebuffer (pipe %d ctl %d)\n", pipe, ctl);
++		return ENODEV;
++	}
++	so.pipe_idx = (unsigned)pipe;
++	so.ctl_idx = (unsigned)ctl;
++	so.pipe = so.dpu + dpu_sspp_off[pipe];
++	so.ctl = so.dpu + dpu_ctl_off[ctl];
++	so.flush = dpu_sspp_flush[pipe] | lm_flush | CTL_FLUSH_CTL;
++	so.save_src0 = so_rd(so.pipe, SSPP_SRC0);
++	so.save_xy = so_rd(so.pipe, SSPP_SRC_XY);
++	so.save_stride = so_rd(so.pipe, SSPP_STRIDE0);
++	so.save_img = so_rd(so.pipe, SSPP_SRC_IMG);
++	so.img_used = so.save_img == ((h << 16) | w);
++	if (!so_smmu(so.save_src0)) {
++		printf("SWEET SCANOUT: SMMU path not usable; display stays on the copy path\n");
++		return ENODEV;
++	}
++	so.ok = true;
++	printf("SWEET SCANOUT: ready: pipe %s ctl%u flush %#x, %s\n", dpu_sspp_name[pipe], ctl,
++	    so.flush, so.iommu ? "iommu window" : "untranslated (needs contiguous surfaces)");
++	return 0;
++}
++
++int
++sweet_scanout_pending(void)
++{
++	return so.ok && (so_rd(so.ctl, CTL_FLUSH) & so.flush) != 0;
++}
++
++unsigned
++sweet_scanout_slots(void)
++{
++	return so.ok ? (so.iommu ? SO_SLOTS : 64u) : 0u;
++}
++
++int
++sweet_scanout_iommu(void)
++{
++	return so.iommu;
++}
++
++int
++sweet_scanout_map(unsigned slot, const uint64_t *seg_pa, const uint64_t *seg_len,
++    unsigned nseg, uint64_t *dev_out)
++{
++	if (!so.ok) {
++		return ENODEV;
++	}
++	if (!so.iommu) {
++		/* Untranslated: one physically contiguous run below 4 GiB. */
++		if (nseg != 1 || seg_pa[0] + seg_len[0] > 0x100000000ull) {
++			return EINVAL;
++		}
++		*dev_out = seg_pa[0];
++		return 0;
++	}
++	if (slot >= SO_SLOTS) {
++		return EINVAL;
++	}
++	uint64_t total = 0;
++	for (unsigned i = 0; i < nseg; ++i) {
++		if ((seg_pa[i] | seg_len[i]) & 0xfffu || seg_pa[i] + seg_len[i] > so.pa_limit) {
++			return EINVAL;
++		}
++		total += seg_len[i];
++	}
++	if (total > SO_WIN) {
++		return E2BIG;
++	}
++	volatile uint64_t *l3 = (volatile uint64_t *)(so.tbl + 0x1000u * (1u + slot * SO_L3_PER_WIN));
++	unsigned j = 0;
++	for (unsigned i = 0; i < nseg; ++i) {
++		for (uint64_t off = 0; off < seg_len[i]; off += 0x1000u) {
++			l3[j++] = (seg_pa[i] + off) | so.leaf_attr | 3u;
++		}
++	}
++	while (j < SO_L3_PER_WIN * 512u) {
++		l3[j++] = 0;
++	}
++	clean_dcache64((addr64_t)(so.tbl_pa + 0x1000u * (1u + slot * SO_L3_PER_WIN)),
++	    0x1000u * SO_L3_PER_WIN, TRUE);
++	so_tlbi();
++	*dev_out = so.win_base + (uint64_t)slot * SO_WIN;
++	return 0;
++}
++
++void
++sweet_scanout_unmap(unsigned slot)
++{
++	if (!so.ok || !so.iommu || slot >= SO_SLOTS) {
++		return;
++	}
++	bzero((void *)(so.tbl + 0x1000u * (1u + slot * SO_L3_PER_WIN)), 0x1000u * SO_L3_PER_WIN);
++	clean_dcache64((addr64_t)(so.tbl_pa + 0x1000u * (1u + slot * SO_L3_PER_WIN)),
++	    0x1000u * SO_L3_PER_WIN, TRUE);
++	so_tlbi();
++}
++
++static bool
++so_latched(unsigned ms)
++{
++	for (unsigned i = 0; i <= ms; ++i) {
++		if (!(so_rd(so.ctl, CTL_FLUSH) & so.flush)) {
++			return true;
++		}
++		if (i < ms) {
++			delay(1000);
++		}
++	}
++	return false;
++}
++
++int
++sweet_scanout_flip(uint64_t dev, uint32_t stride, uint32_t img_w, uint32_t img_h,
++    uint32_t sx, uint32_t sy)
++{
++	if (!so.ok) {
++		return ENODEV;
++	}
++	if (so_rd(so.ctl, CTL_FLUSH) & so.flush) {
++		return EBUSY;                            /* last flip not latched yet */
++	}
++	if (so.cb) {
++		uint32_t fsr = so_rd(so.cb, 0x58);
++		if (fsr & 0x1feu) {
++			if (so.faults++ < 4) {
++				printf("SWEET SCANOUT: cb%u fault FSR %#x FAR %08x%08x FSYNR0 %#x SID %#x\n",
++				    so.cbn, fsr, so_rd(so.cb, 0x64), so_rd(so.cb, 0x60), so_rd(so.cb, 0x68),
++				    so_rd(so.gr1, 0x400 + 4 * so.cbn) & 0xffffu);
++			}
++			so_wr(so.cb, 0x58, fsr);
++			return EIO;
++		}
++	}
++	if (dev + (uint64_t)(sy + so.fb_h) * stride > 0x100000000ull || stride > 0xffffu ||
++	    sx + so.fb_w > img_w || sy + so.fb_h > img_h) {
++		return EINVAL;
++	}
++	so_wr(so.pipe, SSPP_SRC0, (uint32_t)dev);
++	so_wr(so.pipe, SSPP_STRIDE0, (so.save_stride & 0xffff0000u) | stride);
++	so_wr(so.pipe, SSPP_SRC_XY, (sy << 16) | sx);
++	if (so.img_used) {
++		so_wr(so.pipe, SSPP_SRC_IMG, (img_h << 16) | img_w);
++	}
++	so_wr(so.ctl, CTL_FLUSH, so.flush);
++	so.flipped = true;
++	return 0;
++}
++
++static void
++so_put_back(void)
++{
++	so_wr(so.pipe, SSPP_SRC0, so.save_src0);
++	so_wr(so.pipe, SSPP_STRIDE0, so.save_stride);
++	so_wr(so.pipe, SSPP_SRC_XY, so.save_xy);
++	if (so.img_used) {
++		so_wr(so.pipe, SSPP_SRC_IMG, so.save_img);
++	}
++	so_wr(so.ctl, CTL_FLUSH, so.flush);
++}
++
++/* Back to the boot framebuffer; returns once the hardware latched it. */
++void
++sweet_scanout_restore(void)
++{
++	if (!so.ok || !so.flipped) {
++		return;
++	}
++	(void)so_latched(40);
++	so_put_back();
++	if (!so_latched(60)) {
++		printf("SWEET SCANOUT: restore flush not latched\n");
++	}
++	so.flipped = false;
++}
++
++/* Panic: show the console framebuffer again, no waiting, no locks. */
++void
++sweet_scanout_panic(void)
++{
++	if (so.ok && so.flipped) {
++		so_put_back();
++		so.flipped = false;
++	}
++}
++
++void
++sweet_scanout_clean(uint64_t pa, uint64_t len)
++{
++	while (len > 0) {
++		unsigned n = len > 0x40000000ull ? 0x40000000u : (unsigned)len;
++		clean_dcache64((addr64_t)pa, n, TRUE);
++		pa += n;
++		len -= n;
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_touch.c b/bsd/dev/sweet_touch.c
+index 43039c2..b5da115 100644
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -101,7 +101,7 @@ static struct {
+ 	uint64_t dma_pa, dma_dev;          /* CPU physical / device (IOVA) address */
+ 	vm_offset_t pt;
+ 	uint64_t pt_pa;
+-	unsigned gpii;
++	unsigned gpii, seid;               /* seid: serial engine the channels serve */
+ 	uint32_t ev_rp, ev_wp, ch_wp[2];   /* ring offsets in bytes */
+ 	uint32_t gpi_err;
+ 	bool gpi_seen;
+@@ -374,7 +374,7 @@ gpi_ch_program(unsigned k)
+ 	gpi_wr(GPI_CH_CTX(n, k) + 0x8, (uint32_t)ring);
+ 	gpi_wr(GPI_CH_CTX(n, k) + 0xc, (uint32_t)(ring >> 32));
+ 	gpi_wr(GPI_CH_DB(n, k) + 0x4, (uint32_t)(ring >> 32));
+-	gpi_wr(GPI_CH_SCR(n, k, 0), ((k ? 0u : 1u) << 16) | (GPI_PROTO_I2C << 4) | GPI_SEID);
++	gpi_wr(GPI_CH_SCR(n, k, 0), ((k ? 0u : 1u) << 16) | (GPI_PROTO_I2C << 4) | st.seid);
+ 	gpi_wr(GPI_CH_SCR(n, k, 1), 0);
+ 	gpi_wr(GPI_CH_SCR(n, k, 2), 0);
+ 	gpi_wr(GPI_CH_SCR(n, k, 3), 0);
+@@ -592,6 +592,7 @@ gpi_init(void)
+ 	if (!st.gpi) {
+ 		return false;
+ 	}
++	st.seid = GPI_SEID;
+ 	/* Pick a free GPII owned by this EE. */
+ 	st.gpii = 99;
+ 	for (unsigned n = 0; n < 6; ++n) {
+@@ -1511,6 +1512,287 @@ touch_se_init(void)
+ 	return true;
+ }
+ 
++/*
++ * ---- FP4 haptics: Awinic AW8695 LRA driver, boot test ----
++ * Live DT: aw8695_haptic@5A on i2c@990000 (QUP1 SE4, qcom,shared, GPI DMA
++ * like the touch SE), reset-gpio 90, irq-gpio 85, pins gpio4/5 = qup14.
++ * Mainline FP4 dts only notes "awinic,aw8695 @ 5a"; the register sequence
++ * follows Luca Weiss's (Fairphone) aw8695-haptics.c RFC (2022): chip reset,
++ * basic init with the FP4 DT boost values, a 102-byte sine waveform into
++ * the chip's SRAM, RAM-mode playback. The touch thread borrows its GPII:
++ * the two channels are reset and pointed at SE4, then back at SE2.
++ * Boot-arg sweetvib=0 skips it.
++ */
++#define VIB_SE_PA       0x00990000u
++#define VIB_GCC_VOTE_BIT 24u          /* gcc_qupv3_wrap1_s4_clk */
++#define VIB_RCG         0x224d8u      /* gcc_qupv3_wrap1_s4_clk_src */
++#define VIB_HALT        0x224d4u
++#define VIB_SEID        4u
++#define VIB_ADDR        0x5au
++#define VIB_TLMM_PA     0x0f154000u   /* gpio84..91 */
++#define VIB_GPIO_SDA    4u
++#define VIB_GPIO_SCL    5u
++#define VIB_GPIO_RST    90u
++#define VIB_GPIO_IRQ    85u
++#define VIB_GPIO_CFG(n) (((n) - 84u) * 0x1000u)
++
++static const uint8_t vib_sine[] = {   /* round(84 * sin(x / 16.25)), two's complement */
++	0x00, 0x05, 0x0a, 0x0f, 0x14, 0x19, 0x1e, 0x23, 0x28, 0x2c, 0x30, 0x35,
++	0x39, 0x3c, 0x40, 0x43, 0x46, 0x49, 0x4b, 0x4d, 0x4f, 0x51, 0x52, 0x53,
++	0x54, 0x54, 0x54, 0x54, 0x53, 0x52, 0x51, 0x4f, 0x4d, 0x4b, 0x49, 0x46,
++	0x43, 0x40, 0x3c, 0x39, 0x35, 0x31, 0x2c, 0x28, 0x23, 0x1f, 0x1a, 0x15,
++	0x10, 0x0b, 0x05, 0x00, 0xfb, 0xf6, 0xf1, 0xec, 0xe7, 0xe2, 0xdd, 0xd9,
++	0xd4, 0xd0, 0xcc, 0xc8, 0xc4, 0xc0, 0xbd, 0xba, 0xb7, 0xb5, 0xb3, 0xb1,
++	0xaf, 0xae, 0xad, 0xac, 0xac, 0xac, 0xac, 0xad, 0xae, 0xaf, 0xb1, 0xb2,
++	0xb5, 0xb7, 0xba, 0xbd, 0xc0, 0xc3, 0xc7, 0xcb, 0xcf, 0xd3, 0xd8, 0xdc,
++	0xe1, 0xe6, 0xeb, 0xf0, 0xf5, 0xfa
++};
++
++static int vib_err;
++
++static int
++aw_rd(uint8_t reg, uint8_t *v)
++{
++	int e = gpi_i2c_xfer(VIB_ADDR, &reg, 1, v, 1);
++	if (e && !vib_err) {
++		vib_err = e;
++		printf("SWEET VIB: read reg %#x err=%d\n", reg, e);
++	}
++	return e;
++}
++
++static int
++aw_wr(uint8_t reg, uint8_t v)
++{
++	uint8_t b[2] = {reg, v};
++	int e = gpi_i2c_xfer(VIB_ADDR, b, 2, NULL, 0);
++	if (e && !vib_err) {
++		vib_err = e;
++		printf("SWEET VIB: write reg %#x=%#x err=%d\n", reg, v, e);
++	}
++	return e;
++}
++
++static int
++aw_upd(uint8_t reg, uint8_t mask, uint8_t val)
++{
++	uint8_t v = 0;
++	int e = aw_rd(reg, &v);
++	return e ? e : aw_wr(reg, (uint8_t)((v & ~mask) | (val & mask)));
++}
++
++static bool
++aw_poll(uint8_t reg, uint8_t mask, uint8_t want, unsigned ms)
++{
++	for (unsigned t = 0; t <= ms; t += 2) {
++		uint8_t v = 0;
++		if (aw_rd(reg, &v)) {
++			return false;
++		}
++		if ((v & mask) == want) {
++			return true;
++		}
++		touch_wait(2);
++	}
++	return false;
++}
++
++static void
++vib_gpio(vm_offset_t base, uint32_t off, unsigned mux, unsigned pull, bool out, bool high)
++{
++	if (out) {
++		touch_wr(base, off + 4u, (touch_rd(base, off + 4u) & ~2u) | (high ? 2u : 0u));
++	}
++	uint32_t cfg = touch_rd(base, off) & ~0x3ffu;
++	touch_wr(base, off, cfg | (mux << 2) | pull | (out ? 0x200u : 0u));
++}
++
++static bool
++vib_clocks(vm_offset_t se)
++{
++	touch_wr(st.gcc, TOUCH_GCC_VOTE, touch_rd(st.gcc, TOUCH_GCC_VOTE) | (1u << VIB_GCC_VOTE_BIT));
++	uint32_t dfs = touch_rd(st.gcc, VIB_RCG + 0x14u), cfg = touch_rd(st.gcc, VIB_RCG + 4u);
++	printf("SWEET VIB: gcc vote=%#x rcg=%#x cfg=%#x dfs=%#x halt=%#x\n",
++	    touch_rd(st.gcc, TOUCH_GCC_VOTE), touch_rd(st.gcc, VIB_RCG), cfg, dfs,
++	    touch_rd(st.gcc, VIB_HALT));
++	uint32_t sel = 8;
++	if (dfs & 1u) {
++		for (uint32_t lvl = 0; lvl < 8 && sel == 8; ++lvl) {
++			if ((touch_rd(st.gcc, VIB_RCG + 0x1cu + 4u * lvl) & 0x371fu) == 1u) {
++				sel = lvl;
++			}
++		}
++		if (sel == 8) {
++			printf("SWEET VIB: no XO/1 DFS level\n");
++			return false;
++		}
++	} else {
++		cfg = (cfg & ~(0x371fu | (1u << 20))) | 1u;
++		touch_wr(st.gcc, VIB_RCG + 4u, cfg);
++		touch_wr(st.gcc, VIB_RCG, touch_rd(st.gcc, VIB_RCG) | 1u);
++		if (!touch_wait_clear(st.gcc, VIB_RCG, 1u)) {
++			printf("SWEET VIB: RCG update timeout\n");
++			return false;
++		}
++	}
++	if (!(touch_rd(st.gcc, VIB_HALT) & 2u) && !touch_wait_clear(st.gcc, VIB_HALT, 1u << 31)) {
++		printf("SWEET VIB: SE4 clock halted (%#x)\n", touch_rd(st.gcc, VIB_HALT));
++		return false;
++	}
++	if (sel != 8) {
++		touch_wr(se, SE_CLK_SEL, sel);
++	}
++	return true;
++}
++
++static void
++vib_buzz(unsigned ms)
++{
++	/* aw8695_haptics_stop + start: standby, waveform 1 looped, RAM mode, GO. */
++	aw_wr(0x05, 0);                                      /* GO off */
++	(void)aw_poll(0x46, 0x0f, 0, 200);                   /* GLB_STATE idle */
++	aw_upd(0x03, 1u << 5, 1u << 5);                      /* SYSINTM: UVLO off */
++	aw_upd(0x04, 1u << 0, 1u << 0);                      /* SYSCTRL: standby */
++	aw_wr(0x07, 0x01);                                   /* WAVSEQ1 = waveform 1 */
++	aw_upd(0x0f, 0xf0, 0xf0);                            /* WAVLOOP1 seq1: infinite */
++	aw_wr(0x08, 0x00);                                   /* WAVSEQ2 = end */
++	aw_upd(0x0f, 0x0f, 0x00);
++	aw_upd(0x04, 0x0c, 0x00);                            /* SYSCTRL: RAM mode */
++	aw_upd(0x04, 0x02, 0x00);                            /* boost bypass */
++	aw_upd(0x04, 0x01, 0x00);                            /* active */
++	uint8_t v;
++	aw_rd(0x02, &v);                                     /* SYSINT: clear */
++	aw_upd(0x03, 1u << 5, 0);                            /* SYSINTM: UVLO on */
++	aw_wr(0x05, 0x01);                                   /* GO */
++	touch_wait(ms);
++	uint8_t sysst = 0, glb = 0;
++	aw_rd(0x01, &sysst);
++	aw_rd(0x46, &glb);
++	aw_wr(0x05, 0);
++	bool idle = aw_poll(0x46, 0x0f, 0, 200);
++	aw_upd(0x03, 1u << 5, 1u << 5);
++	aw_upd(0x04, 1u << 0, 1u << 0);
++	printf("SWEET VIB: buzz %u ms: SYSST %#x GLB_STATE %#x while playing, %s after\n",
++	    ms, sysst, glb, idle ? "idle" : "NOT idle");
++}
++
++static void
++vib_test(void)
++{
++	int on = 1;
++	(void)PE_parse_boot_argn("sweetvib", &on, sizeof(on));
++	if (!on || !st.gsi || st.dead) {
++		printf("SWEET VIB: skipped (sweetvib=%d gsi=%d)\n", on, st.gsi);
++		return;
++	}
++	vm_offset_t se = ml_io_map(VIB_SE_PA, 0x4000);
++	vm_offset_t g2 = ml_io_map(VIB_TLMM_PA, 0x8000);
++	if (!se || !g2) {
++		return;
++	}
++	if (!vib_clocks(se)) {
++		return;
++	}
++	uint32_t fw = touch_rd(se, SE_FW);
++	printf("SWEET VIB: se4 fw=%#x proto=%u status=%#x if_disable=%#x dma=%#x\n", fw,
++	    (fw >> 8) & 0xffu, touch_rd(se, SE_STATUS), touch_rd(se, 0x64), touch_rd(se, SE_DMA));
++	if (((fw >> 8) & 0xffu) != 3u || (touch_rd(se, SE_STATUS) & 1u)) {
++		printf("SWEET VIB: SE4 not an idle I2C engine; skipped\n");
++		return;
++	}
++	printf("SWEET VIB: TLMM gpio4=%#x gpio5=%#x rst90=%#x/%#x irq85=%#x/%#x\n",
++	    touch_rd(st.gpio, TOUCH_GPIO_CFG(VIB_GPIO_SDA)), touch_rd(st.gpio, TOUCH_GPIO_CFG(VIB_GPIO_SCL)),
++	    touch_rd(g2, VIB_GPIO_CFG(VIB_GPIO_RST)), touch_rd(g2, VIB_GPIO_CFG(VIB_GPIO_RST) + 4u),
++	    touch_rd(g2, VIB_GPIO_CFG(VIB_GPIO_IRQ)), touch_rd(g2, VIB_GPIO_CFG(VIB_GPIO_IRQ) + 4u));
++	touch_gpio(VIB_GPIO_SDA, 1, 3, 0, false, false);     /* qup14, pull-up, 2 mA (DT) */
++	touch_gpio(VIB_GPIO_SCL, 1, 3, 0, false, false);
++	vib_gpio(g2, VIB_GPIO_CFG(VIB_GPIO_IRQ), 0, 3, false, false);
++	/* aw8695_hw_reset: low ~1 ms, high, ~3.5 ms before I2C. */
++	vib_gpio(g2, VIB_GPIO_CFG(VIB_GPIO_RST), 0, 0, true, false);
++	touch_wait(2);
++	vib_gpio(g2, VIB_GPIO_CFG(VIB_GPIO_RST), 0, 0, true, true);
++	touch_wait(5);
++
++	/* SE4 into GPI mode (geni_se_select_gpi_mode), as for SE2. */
++	touch_wr(se, 0xe18, 0);
++	touch_wr(se, 0x618, 0xffffffffu);
++	touch_wr(se, 0x648, 0xffffffffu);
++	touch_wr(se, 0xc44, 0xffffffffu);
++	touch_wr(se, 0xd44, 0xffffffffu);
++	touch_wr(se, 0xe1c, 0);
++	touch_wr(se, 0x614, touch_rd(se, 0x614) & ~((1u << 0) | (1u << 30) | (1u << 26) | (1u << 27)));
++	touch_wr(se, SE_DMA, 1u);
++	touch_wr(se, 0xe18, touch_rd(se, 0xe18) | 0xfu);
++
++	st.seid = VIB_SEID;
++	gpi_recover();
++	if (st.dead) {
++		printf("SWEET VIB: GPI channels did not move to SE4\n");
++		return;
++	}
++	vib_err = 0;
++	uint8_t id = 0;
++	int e = aw_rd(0x00, &id);
++	printf("SWEET VIB: AW8695 id err=%d %#x (expect 0x95)\n", e, id);
++	if (!e && id == 0x95u) {
++		aw_wr(0x00, 0xaa);                                /* soft reset */
++		touch_wait(2);
++		uint8_t v;
++		aw_rd(0x02, &v);                                  /* SYSINT: clear UVLI */
++		aw_upd(0x20, 1u << 2, 1u << 2);                   /* DBGCTRL: edge irq */
++		aw_upd(0x03, 0xe6, 0x80);                         /* SYSINTM: BSTERR off; OV/UVLO/OCD/OT on */
++		aw_upd(0x03, 1u << 5, 1u << 5);                   /* standby: UVLO off */
++		aw_upd(0x04, 1u << 0, 1u << 0);
++		aw_upd(0x2e, 0x60, 2u << 5);                      /* PWMDBG: 24 kHz */
++		aw_wr(0x31, 0x30);                                /* BSTDBG1..3 (FP4 DT vib_bstdbg) */
++		aw_wr(0x32, 0xeb);
++		aw_wr(0x33, 0xd4);
++		aw_wr(0x4d, 0x12);                                /* TSET (vib_tset) */
++		aw_wr(0x5d, 0x68);                                /* R_SPARE (vib_r_spare) */
++		aw_upd(0x35, 0x0c, 3u << 2);                      /* ANADBG: IOC 4.65 A */
++		aw_upd(0x34, 0x07, 1u);                           /* BSTCFG: peak 2 A */
++		aw_upd(0x5f, 1u << 5, 1u << 5);                   /* DETCTRL: protect, no action */
++		aw_upd(0x2d, 1u << 7, 0);                         /* PWMPRC off */
++		aw_upd(0x3e, 1u << 7, 0);                         /* PRLVL off */
++		aw_upd(0x47, 1u << 2, 0);                         /* BST_AUTO: manual */
++		/* Offset calibration. */
++		aw_upd(0x04, 1u << 5, 1u << 5);
++		aw_upd(0x5f, 1u << 0, 1u << 0);
++		bool cal = aw_poll(0x5f, 1u << 0, 0, 500);
++		aw_upd(0x04, 1u << 5, 0);
++		aw_upd(0x66, 1u << 6, 1u << 6);                   /* ADCTEST: vbat hw comp */
++		/* SRAM: header (version, start, end big-endian) + sine. */
++		uint16_t start = 0x800u + 5u, end = (uint16_t)(start + sizeof(vib_sine) - 1u);
++		const uint8_t hdr[5] = {0x01, (uint8_t)(start >> 8), (uint8_t)start,
++			                (uint8_t)(end >> 8), (uint8_t)end};
++		aw_upd(0x04, 1u << 5, 1u << 5);
++		aw_wr(0x40, 0x08);
++		aw_wr(0x41, 0x00);
++		for (unsigned i = 0; i < sizeof(hdr) && !vib_err; ++i) {
++			aw_wr(0x42, hdr[i]);
++		}
++		for (unsigned i = 0; i < sizeof(vib_sine) && !vib_err; ++i) {
++			aw_wr(0x42, vib_sine[i]);
++		}
++		aw_upd(0x04, 1u << 5, 0);
++		uint8_t vbat = 0, rl = 0;
++		aw_rd(0x62, &vbat);
++		aw_rd(0x60, &rl);
++		printf("SWEET VIB: init %s (offset cal %s, VBATDET %#x RLDET %#x); buzzing 400/120/120 ms\n",
++		    vib_err ? "FAILED" : "ok", cal ? "done" : "timeout", vbat, rl);
++		if (!vib_err) {
++			vib_buzz(400);
++			touch_wait(250);
++			vib_buzz(120);
++			touch_wait(150);
++			vib_buzz(120);
++		}
++	}
++	st.seid = GPI_SEID;
++	gpi_recover();
++	printf("SWEET VIB: GPI channels back on SE2 (%s)\n", st.dead ? "FAILED: touch stopped" : "ok");
++}
++
+ static void
+ touch_thread(void *arg, wait_result_t result)
+ {
+@@ -1637,6 +1919,7 @@ touch_thread(void *arg, wait_result_t result)
+ 		hx_dump("first event", first);
+ 	}
+ 	st.kind = TOUCH_HIMAX;
++	vib_test();
+ 	printf("SWEET TOUCH: selected Himax HX83112A, %ux%u, poll=10ms irq-hint=%d\n",
+ 	    HX_W, HX_H, st.irq_hint);
+ 	unsigned errors = 0, ticks = 0;
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index a62416c..0b1a046 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -33,10 +33,35 @@
+  * default framebuffer surface. The kernel text console keeps drawing over
+  * the GUI by default: boot-arg sweetfb_noconsole=1 stops drawing it from
+  * the first swap on (it still reaches the persistent log; panics draw).
++ *
++ * FP4 direct scanout (sweet_scanout.c, boot-arg sweetscanout=0 to disable):
++ * when a swap has one full-screen layer, the display pipe is pointed at that
++ * surface (its pages mapped into the MDP's SMMU window) and the frame is
++ * shown at the next vsync with no copy; only its cache lines are cleaned.
++ * Anything else (several layers, scaling, odd formats) falls back to the
++ * copy into the boot framebuffer, which the pipe is pointed back at first.
++ * Flips run at 60 Hz. Boot-arg sweetscanoutdelay=N (seconds) keeps the copy
++ * path for N s after the first swap, so boot diagnostics stay readable.
+  */
+ #include "SweetSurface.h"
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
++extern "C" void (*sweet_console_panic_hook)(void);
++
++/* bsd/dev/sweet_scanout.c: point the display pipe at a surface (no copy). */
++extern "C" {
++int sweet_scanout_probe(uint64_t fb_pa, uint32_t w, uint32_t h, uint32_t stride);
++int sweet_scanout_map(unsigned slot, const uint64_t *seg_pa, const uint64_t *seg_len,
++    unsigned nseg, uint64_t *dev_out);
++void sweet_scanout_unmap(unsigned slot);
++int sweet_scanout_flip(uint64_t dev, uint32_t stride, uint32_t img_w, uint32_t img_h,
++    uint32_t sx, uint32_t sy);
++void sweet_scanout_restore(void);
++void sweet_scanout_panic(void);
++void sweet_scanout_clean(uint64_t pa, uint64_t len);
++unsigned sweet_scanout_slots(void);
++int sweet_scanout_pending(void);
++}
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -50,6 +75,7 @@ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
+ #include <sys/proc.h>
++#include <sys/errno.h>
+ 
+ enum {
+ 	kSweetFBGetLayerDefaultSurface  = 3,
+@@ -81,6 +107,7 @@ enum {
+ #define SWEET_FB_LOGICAL_W              1125
+ #define SWEET_FB_LOGICAL_H              2436
+ #define SWEET_FB_FORMAT_BGRA            0x42475241
++#define SWEET_FB_SCAN_SLOTS             8
+ 
+ class IOMobileFramebuffer : public IOService {
+ 	OSDeclareDefaultStructors(IOMobileFramebuffer);
+@@ -117,11 +144,33 @@ public:
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+ 
++	/* Direct scanout */
++	struct ScanSlot {
++		SweetSurface *surface;  /* retained while mapped */
++		uint64_t      dev;      /* device address of the surface memory */
++		uint64_t     *pa, *len; /* physical segments (for cache cleaning) */
++		unsigned      nseg, cap;
++		uint64_t      lastUse;
++	};
++	bool          fScan;          /* probe ok: flips possible */
++	bool          fScanOn;        /* the pipe shows a surface, not fPixels */
++	int           fShownSlot;     /* slot on screen, -1 = none */
++	unsigned      fScanSlots;
++	ScanSlot      fSlots[SWEET_FB_SCAN_SLOTS];
++	uint64_t      fScanDelayUntil;     /* vsync count; 0 = not started */
++	uint32_t      fScanDelayTicks;
++	uint64_t      fScanFlips, fScanCopies, fScanBusy;
++	uint32_t      fScanLogged;
++	uint8_t       fShown[SWEET_FB_SWAP_REC_SIZE];       /* frame on screen */
++
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+-	void present(const uint8_t *rec);
++	bool present(const uint8_t *rec);
++	void copyLayers(const uint8_t *rec);
++	int scanout(const uint8_t *rec);
++	int scanSlot(SweetSurface *s);
+ };
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+@@ -197,6 +246,21 @@ AppleCLCD::start(IOService *provider)
+ 	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
+ 	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 
++	fShownSlot = -1;
++	if (sweet_scanout_probe(fPhys, fWidth, fHeight, fRowBytes) == 0) {
++		uint32_t delay_s = 0;
++		PE_parse_boot_argn("sweetscanoutdelay", &delay_s, sizeof(delay_s));
++		fScanSlots = sweet_scanout_slots();
++		if (fScanSlots > SWEET_FB_SCAN_SLOTS) {
++			fScanSlots = SWEET_FB_SCAN_SLOTS;
++		}
++		fScanDelayTicks = delay_s * 60u;
++		fScan = fScanSlots > 0;
++		sweet_console_panic_hook = sweet_scanout_panic;
++		IOLog("SWEET FB: direct scanout on (%u surface slots, first flip %u s after the first swap)\n",
++		    fScanSlots, delay_s);
++	}
++
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+@@ -218,6 +282,14 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		0, 0,
+ 	};
+ 
++	if (fb->fPowerOff && fb->fScanOn) {
++		/* Going dark: put the frame on screen into the panel memory first,
++		 * point the pipe back at it, then the fade below works on it. */
++		fb->copyLayers(fb->fShown);
++		sweet_scanout_restore();
++		fb->fScanOn = false;
++		fb->fShownSlot = -1;
++	}
+ 	IOLockLock(fb->fLock);
+ 	for (unsigned int i = 0; i < fb->fClients->getCount(); i++) {
+ 		IOMobileFramebufferUserClient *client =
+@@ -242,7 +314,8 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 		return;
+ 	}
+-	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
++	uint32_t ticks = fb->fScan ? 1u : fb->fFlushTicks;
++	bool flush = fb->fDirty && (count % ticks) == 0;
+ 	uint8_t *rec = NULL;
+ 	if (flush) {
+ 		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+@@ -253,7 +326,16 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 	}
+ 	IOLockUnlock(fb->fLock);
+ 	if (rec != NULL) {
+-		fb->present(rec);
++		if (!fb->present(rec)) {
++			/* Last flip not latched yet: try again next vsync, unless a
++			 * newer swap arrived meanwhile. */
++			IOLockLock(fb->fLock);
++			if (!fb->fDirty) {
++				memcpy(fb->fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++				fb->fDirty = true;
++			}
++			IOLockUnlock(fb->fLock);
++		}
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 	}
+ 	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+@@ -308,11 +390,209 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	}
+ }
+ 
+-void
+-AppleCLCD::present(const uint8_t *rec)
++static uint32_t sweet_fb_reject_logged;
++
++#define SCAN_REJECT(...) do { \
++	if (sweet_fb_reject_logged < 16) { \
++	        sweet_fb_reject_logged++; \
++	        IOLog("SWEET FB: scanout: copy instead: " __VA_ARGS__); \
++	} \
++} while (0)
++
++/* Slot holding surface s (mapped for the display), or -1. */
++int
++AppleCLCD::scanSlot(SweetSurface *s)
++{
++	int v = -1;
++	for (unsigned i = 0; i < fScanSlots; i++) {
++		if (fSlots[i].surface == s) {
++			return (int)i;
++		}
++	}
++	for (unsigned i = 0; i < fScanSlots && v < 0; i++) {
++		if (fSlots[i].surface == NULL) {
++			v = (int)i;
++		}
++	}
++	if (v < 0) {
++		uint64_t best = ~0ULL;
++		for (unsigned i = 0; i < fScanSlots; i++) {
++			if ((int)i != fShownSlot && fSlots[i].lastUse < best) {
++				best = fSlots[i].lastUse;
++				v = (int)i;
++			}
++		}
++	}
++	if (v < 0) {
++		return -1;
++	}
++	ScanSlot *sl = &fSlots[v];
++	if (sl->surface != NULL) {
++		/* Not on screen, and the last flip has latched (checked by caller). */
++		sweet_scanout_unmap((unsigned)v);
++		OSSafeReleaseNULL(sl->surface);
++	}
++	IOByteCount total = s->memory->getLength();
++	unsigned cap = (unsigned)(total / PAGE_SIZE) + 2;
++	if (sl->cap < cap) {
++		if (sl->pa != NULL) {
++			IOFreeData(sl->pa, sl->cap * sizeof(uint64_t));
++			IOFreeData(sl->len, sl->cap * sizeof(uint64_t));
++		}
++		sl->pa = (uint64_t *)IOMallocData(cap * sizeof(uint64_t));
++		sl->len = (uint64_t *)IOMallocData(cap * sizeof(uint64_t));
++		sl->cap = (sl->pa != NULL && sl->len != NULL) ? cap : 0;
++		if (sl->cap == 0) {
++			if (sl->pa != NULL) {
++				IOFreeData(sl->pa, cap * sizeof(uint64_t));
++			}
++			if (sl->len != NULL) {
++				IOFreeData(sl->len, cap * sizeof(uint64_t));
++			}
++			sl->pa = sl->len = NULL;
++			return -1;
++		}
++	}
++	unsigned n = 0;
++	for (IOByteCount off = 0; off < total;) {
++		IOByteCount len = 0;
++		addr64_t pa = s->memory->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
++		if (pa == 0 || len == 0) {
++			SCAN_REJECT("surface %u: no physical segment at %#llx\n", s->id, (uint64_t)off);
++			return -1;
++		}
++		if (len > total - off) {
++			len = total - off;
++		}
++		if (n > 0 && sl->pa[n - 1] + sl->len[n - 1] == pa) {
++			sl->len[n - 1] += len;
++		} else if (n < sl->cap) {
++			sl->pa[n] = pa;
++			sl->len[n] = len;
++			n++;
++		} else {
++			return -1;
++		}
++		off += len;
++	}
++	sl->nseg = n;
++	uint64_t dev = 0;
++	int r = sweet_scanout_map((unsigned)v, sl->pa, sl->len, n, &dev);
++	if (r != 0) {
++		SCAN_REJECT("surface %u (%u segments) not mappable: %d\n", s->id, n, r);
++		return -1;
++	}
++	s->retain();
++	sl->surface = s;
++	sl->dev = dev;
++	IOLog("SWEET FB: scanout slot %d = surface %u %ux%u bpr %u, %u segments, dev %#llx\n",
++	    v, s->id, s->width, s->height, s->bytesPerRow, n, dev);
++	return v;
++}
++
++/*
++ * Show the swap by pointing the display pipe at its surface. 0 = flipped,
++ * EBUSY = previous flip still pending (retry), EIO = scanout broken (stop
++ * using it), anything else = this frame needs the copy path.
++ */
++int
++AppleCLCD::scanout(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
++	int layer = -1;
++	for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
++		if ((mask & (1u << l)) && get32(rec, 0x54 + 4 * l) != 0) {
++			if (layer >= 0) {
++				SCAN_REJECT("layers mask %#x\n", mask);
++				return EINVAL;
++			}
++			layer = (int)l;
++		}
++	}
++	if (layer < 0) {
++		return EINVAL;
++	}
++	SweetSurface *s = sweet_surface_copy(get32(rec, 0x54 + 4 * (uint32_t)layer));
++	if (s == NULL) {
++		return EINVAL;
++	}
++	if (s == fSurface) {
++		s->release();       /* drawn straight into the panel memory */
++		return EINVAL;
++	}
++	const uint8_t *a = rec + 0x64 + 16 * layer;
++	const uint8_t *b = rec + 0xc4 + 16 * layer;
++	int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4);
++	int32_t aw = (int32_t)get32(a, 8), ah = (int32_t)get32(a, 12);
++	int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4);
++	int32_t w = (int32_t)get32(b, 8), h = (int32_t)get32(b, 12);
++	if (w <= 0 || h <= 0) {
++		w = (int32_t)s->width;
++		h = (int32_t)s->height;
++	}
++	if (aw <= 0 || ah <= 0) {
++		aw = w;
++		ah = h;
++	}
++	int32_t srcX = sx + (fOffX - dx), srcY = sy + (fOffY - dy);
++	uint64_t need = (uint64_t)s->offset + (uint64_t)(srcY + (int32_t)fHeight) * s->bytesPerRow;
++	int r = EINVAL;
++	if (aw != w || ah != h || dx > fOffX || dy > fOffY ||
++	    dx + w < fOffX + (int32_t)fWidth || dy + h < fOffY + (int32_t)fHeight) {
++		SCAN_REJECT("layer %d a %d,%d %dx%d b %d,%d %dx%d does not cover the panel 1:1\n",
++		    layer, sx, sy, aw, ah, dx, dy, w, h);
++	} else if (srcX < 0 || srcY < 0 || srcX + (int32_t)fWidth > (int32_t)s->width ||
++	    srcY + (int32_t)fHeight > (int32_t)s->height) {
++		SCAN_REJECT("surface %u %ux%u too small for crop %d,%d\n", s->id, s->width, s->height,
++		    srcX, srcY);
++	} else if (s->bytesPerElement != 4 || s->elementWidth != 1 || s->elementHeight != 1 ||
++	    s->pixelFormat != SWEET_FB_FORMAT_BGRA || (s->bytesPerRow & 15) || (s->offset & 63) ||
++	    s->memory == NULL || need > s->memory->getLength()) {
++		SCAN_REJECT("surface %u fmt %#x bpe %u bpr %u offset %u\n", s->id, s->pixelFormat,
++		    s->bytesPerElement, s->bytesPerRow, s->offset);
++	} else if (sweet_scanout_pending()) {
++		r = EBUSY;
++	} else {
++		int slot = scanSlot(s);
++		if (slot >= 0) {
++			ScanSlot *sl = &fSlots[slot];
++			/* The pipe reads DRAM: clean the visible rows out of the CPU caches. */
++			uint64_t start = (uint64_t)s->offset + (uint64_t)srcY * s->bytesPerRow;
++			uint64_t end = start + (uint64_t)fHeight * s->bytesPerRow;
++			uint64_t base = 0;
++			for (unsigned i = 0; i < sl->nseg && base < end; i++) {
++				uint64_t lo = base > start ? base : start;
++				uint64_t hi = base + sl->len[i] < end ? base + sl->len[i] : end;
++				if (hi > lo) {
++					sweet_scanout_clean(sl->pa[i] + (lo - base), hi - lo);
++				}
++				base += sl->len[i];
++			}
++			r = sweet_scanout_flip(sl->dev + s->offset, s->bytesPerRow, s->width, s->height,
++			    (uint32_t)srcX, (uint32_t)srcY);
++			if (r == 0) {
++				sl->lastUse = fVsyncCount;
++				fShownSlot = slot;
++				fScanOn = true;
++				if (fScanLogged < 6) {
++					fScanLogged++;
++					IOLog("SWEET FB: flip %llu: slot %d surface %u dev %#llx crop %d,%d bpr %u\n",
++					    fScanFlips + 1, slot, s->id, sl->dev + s->offset, srcX, srcY,
++					    s->bytesPerRow);
++				}
++			} else if (r != EBUSY) {
++				SCAN_REJECT("flip failed: %d\n", r);
++			}
++		}
++	}
++	s->release();
++	return r;
++}
+ 
++/* Returns false if the frame was not shown yet (retry at the next vsync). */
++bool
++AppleCLCD::present(const uint8_t *rec)
++{
+ 
+ 	if (!fConsolePaused) {
+ 		int quiet = 0;
+@@ -324,6 +604,47 @@ AppleCLCD::present(const uint8_t *rec)
+ 		}
+ 	}
+ 
++	if (fScan) {
++		if (fScanDelayUntil == 0) {
++			fScanDelayUntil = fVsyncCount + fScanDelayTicks + 1;
++		}
++		if (fVsyncCount >= fScanDelayUntil) {
++			int r = scanout(rec);
++			if (r == 0) {
++				memcpy(fShown, rec, SWEET_FB_SWAP_REC_SIZE);
++				if ((++fScanFlips % 2000) == 0) {
++					IOLog("SWEET FB: scanout %llu flips, %llu copies, %llu retries\n",
++					    fScanFlips, fScanCopies, fScanBusy);
++				}
++				return true;
++			}
++			if (r == EBUSY) {
++				fScanBusy++;
++				return false;
++			}
++			if (r == EIO) {
++				IOLog("SWEET FB: scanout fault: back to copying for good\n");
++				fScan = false;
++			}
++		}
++		fScanCopies++;
++	}
++	copyLayers(rec);
++	memcpy(fShown, rec, SWEET_FB_SWAP_REC_SIZE);
++	if (fScanOn) {
++		sweet_scanout_restore();
++		fScanOn = false;
++		fShownSlot = -1;
++	}
++	return true;
++}
++
++/* Copy each enabled layer's surface into the panel memory (no scaling). */
++void
++AppleCLCD::copyLayers(const uint8_t *rec)
++{
++	uint32_t mask = get32(rec, 0x104);
++
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+ 		uint32_t id = get32(rec, 0x54 + 4 * layer);
+ 		const uint8_t *a = rec + 0x64 + 16 * layer;
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 7f90c56..3c58b9f 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -27,6 +27,9 @@
+  */
+ #include "SweetSurface.h"
+ 
++extern "C" unsigned sweet_scanout_slots(void);  /* bsd/dev/sweet_scanout.c */
++extern "C" int sweet_scanout_iommu(void);
++
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOUserClient.h>
+@@ -688,8 +691,18 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		IOBufferMemoryDescriptor *mem = NULL;
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+ 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
+-			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+-			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
++			if (s->allocSize >= 8 * 1024 * 1024 && sweet_scanout_slots() != 0 &&
++			    !sweet_scanout_iommu()) {
++				/* Untranslated display stream: a framebuffer-sized surface the
++				 * pipe can scan out must be contiguous and below 4 GiB. */
++				mem = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++				    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
++				    s->allocSize, 0xffffc000ULL);
++			}
++			if (mem == NULL) {
++				mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++				    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
++			}
+ 		}
+ 		if (mem == NULL) {
+ 			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index c86b9e7..f6482ef 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -274,6 +274,12 @@ extern void sweet_log_append(const char *c, int size);  /* bsd/dev/sweet_ufs.c *
+  * the GUI. A panic draws again.
+  */
+ int sweet_console_muted;
++/*
++ * Set by AppleCLCD while the display pipe may show an IOSurface instead of
++ * the console framebuffer (direct scanout): called once when a panic starts
++ * printing, to point the pipe back at the console.
++ */
++void (*sweet_console_panic_hook)(void);
+ #endif
+ 
+ static inline void
+@@ -283,6 +289,11 @@ _cnputs(char *c, int size, bool poll)
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ 	sweet_log_append(c, size);
++	if (sweet_console_panic_hook != NULL && panic_active()) {
++		void (*hook)(void) = sweet_console_panic_hook;
++		sweet_console_panic_hook = NULL;
++		hook();
++	}
+ 	if (sweet_console_muted && !panic_active()) {
+ 		return;
+ 	}
