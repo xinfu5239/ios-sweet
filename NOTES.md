@@ -10,7 +10,10 @@
   SN6/SN0/SH0, event polling in RAM. 900E causes are read from a QPST/Sahara RAM dump
   (OCIMEM TZ log; that is how the A2NOC error on IOVA 0x102000 / SID 0x4c3 was found).
 - 2026-12-24 touch15 (commit cfda604, CI run 50984780555): TOUCH WORKS in iOS (unlock, Home
-  Screen, Settings). Next: clean up debug traces, IRQ-driven reports, resume handling.
+  Screen, Settings). 2026-12-26 touch16 (62f15a6, run 51948447664): home gesture + app switcher
+  work; patch 0085 cpufreq: big cores were at 300 MHz, now 2208 (little 1516 -> 1804); UI snappier.
+  Next: display scanout straight from the iOS surface (no 10 MB memcpy per frame), IRQ touch,
+  resume handling; later haptics (AW8695), then DSP boot (needed for both audio and Wi-Fi).
 - Builds: `gh workflow run xnu.yml --ref fp4 -f runner=macos-15` (arm64 queue is often full) or
   `-f runner=macos-15-intel`; or on a Mac: `tools/build-local.sh --to <dir>`.
 
