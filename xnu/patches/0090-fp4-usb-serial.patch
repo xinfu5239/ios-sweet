@@ -1,0 +1,689 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index f3a8298..bcdae70 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -9,6 +9,20 @@
+  * in after `fastboot boot`. It never writes a register, and it touches the
+  * DWC3 / PHY register blocks only when the GCC status registers say their
+  * power domain and clocks are on (an access to a gated block would hang).
++ *
++ * FP4 (SM7225): same DWC3 (0x0a600000) and QSCRATCH (0x0a6f8800); QUSB2 at
++ * 0x088e3000; GCC offsets from Linux gcc-sm6350.c (GDSC 0x1a004, master
++ * 0x1a00c, sleep 0x1a014, mock utmi 0x1a018, cfg-noc axi 0x1101c, aggre axi
++ * 0x3e010, phy aux 0x1a050, clkref 0x8c010). DMA goes to RAM above 4 GiB,
++ * so the gadget only starts if the SMMU leaves the USB stream (0x540)
++ * untranslated (like UFS) - checked before anything is written.
++ *
++ * sweetusb=3: CDC-ACM serial function instead of Ethernet. Windows,
++ * Linux and macOS bind it to their built-in serial driver (COM port /
++ * ttyACM). It streams the kernel console (from the last 256 KiB) and takes
++ * line commands: help, log on|off, replay, ls <dir>, get <file>, crash.
++ * File contents go base64 between <<<SWEET-BEGIN>>> / <<<SWEET-END>>>
++ * markers (tools/sweet-serial.py decodes them).
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+@@ -36,33 +50,46 @@
+ #include <net/if_media.h>
+ #include <net/dlil.h>
+ #include <sys/kern_event.h>
++#include <sys/vnode.h>
++#include <sys/uio.h>
++#include <sys/dirent.h>
++#include <sys/fcntl.h>
++#include <sys/kauth.h>
++#include <sys/vnode_if.h>
++#include <kern/kalloc.h>
++#include <stdarg.h>
++#include <stddef.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ void sweet_usb_probe(void);
+ static void sweet_usb_gadget_start(vm_offset_t dwc);
++static bool ud_smmu_untranslated(void);
++static void ud_set_acm(bool on);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
++extern uint64_t sweet_log_position(void);
+ 
+ #define GCC_PA                  0x00100000
+ #define GCC_SIZE                0x00090000
+-#define GCC_USB30_PRIM_GDSCR    0x0f004         /* bit 31: power on */
++#define GCC_USB30_PRIM_GDSCR    0x1a004         /* FP4; bit 31: power on */
+ #define CBCR_CLK_OFF            (1u << 31)
+ 
+ static const struct {
+ 	const char *name;
+ 	uint32_t    off;
+ } usb_cbcr[] = {
+-	{ "master", 0x0f010 },
+-	{ "sleep", 0x0f014 },
+-	{ "utmi", 0x0f018 },
+-	{ "cfg-noc-axi", 0x0502c },
+-	{ "aggre-axi", 0x8201c },
+-	{ "ahb2phy", 0x6a004 },
++	{ "master", 0x1a00c },
++	{ "sleep", 0x1a014 },
++	{ "utmi", 0x1a018 },
++	{ "cfg-noc-axi", 0x1101c },
++	{ "aggre-axi", 0x3e010 },
++	{ "phy-aux", 0x1a050 },
+ 	{ "clkref", 0x8c010 },
+ };
+ 
+ #define DWC3_PA                 0x0a600000
+ #define DWC3_SIZE               0x0000d000
+-#define QUSB2_PA                0x088e2000
++#define QUSB2_PA                0x088e3000      /* FP4 */
+ #define QUSB2_SIZE              0x00000400
+ 
+ static uint32_t
+@@ -76,7 +103,7 @@ usb_rd(vm_offset_t base, uint32_t off)
+ void
+ sweet_usb_probe(void)
+ {
+-	int enabled = 0;	/* FP4: QUSB2 is at 0x088e3000 and GCC offsets differ; opt in with sweetusb=N after porting */
++	int enabled = 0;	/* sweetusb=1 report, 2 USB Ethernet, 3 USB serial */
+ 	uint32_t gdscr, cbcr[sizeof(usb_cbcr) / sizeof(usb_cbcr[0])];
+ 	bool clocks_on = true;
+ 
+@@ -117,13 +144,15 @@ sweet_usb_probe(void)
+ 	    usb_rd(dwc, 0xc404), usb_rd(dwc, 0xc400), usb_rd(dwc, 0xc408), usb_rd(dwc, 0xc40c),
+ 	    usb_rd(dwc, 0xc140));
+ 	if (enabled >= 2) {
++		if (!ud_smmu_untranslated()) {
++			printf("SWEET USB: USB stream is translated by the SMMU; gadget not started\n");
++			return;
++		}
++		ud_set_acm(enabled == 3);
+ 		sweet_usb_gadget_start(dwc);
+ 	}
+-	if (cbcr[5] & CBCR_CLK_OFF) {
+-		printf("SWEET USB: ahb2phy clock off; QUSB2 PHY not read\n");
+-		return;
+-	}
+-	vm_offset_t phy = ml_io_map(QUSB2_PA, QUSB2_SIZE);
++	/* FP4: the QUSB2 PHY's AHB clock has no status bit we know; not read. */
++	vm_offset_t phy = 0;
+ 	if (phy == 0) {
+ 		return;
+ 	}
+@@ -206,9 +235,10 @@ sweet_usb_probe(void)
+ #define UD_DATA         0x1100          /* ep0 data stage, 512 bytes */
+ #define UD_NOTIFY       0x1300          /* 16-byte notification */
+ #define UD_RX           0x2000          /* one received frame */
+-#define UD_TX           0x2800          /* one frame to send */
++#define UD_TX           0x4000          /* one frame / serial chunk to send */
+ #define UD_FRAME_MAX    0x800
+-#define UD_SIZE         0x4000
++#define UD_TX_MAX       0x4000          /* serial: 16 KiB per IN transfer */
++#define UD_SIZE         0x8000
+ 
+ /* Physical endpoints: 2n = OUT, 2n+1 = IN */
+ #define EP_RX           2               /* 0x01 bulk OUT */
+@@ -236,8 +266,25 @@ static struct {
+ 	unsigned    txq_head, txq_count;
+ 	bool        tx_busy;
+ 	uint64_t    rx_frames, tx_frames;
++	/* serial (CDC-ACM) */
++	bool        acm;
++	bool        dtr;            /* host opened the port */
++	bool        log_on;
++	bool        tx_zlp;         /* last IN transfer was a multiple of 512 */
++	uint64_t    log_pos;
++	char        line[512];
++	unsigned    line_len;
++	char        cmd[512];
++	bool        cmd_ready;
++	int         cmd_chan;
+ } ud;
+ 
++static void
++ud_set_acm(bool on)
++{
++	ud.acm = on;
++}
++
+ static inline void
+ dwc_wr(uint32_t off, uint32_t v)
+ {
+@@ -349,9 +396,29 @@ static const uint8_t ud_cfg_desc[80] = {
+ 	7, 5, 0x81, 0x02, 0x00, 0x02, 0,                /* ep 0x81 bulk IN, 512 */
+ 	7, 5, 0x01, 0x02, 0x00, 0x02, 0,                /* ep 0x01 bulk OUT, 512 */
+ };
++/* CDC-ACM serial: comm interface 0 (ACM, interrupt 0x82), data interface 1 (bulk 0x81/0x01). */
++static const uint8_t ud_acm_dev_desc[18] = {
++	18, 1, 0x00, 0x02, 0x02, 0x00, 0x00, 64,
++	0x09, 0x12, 0x02, 0x00, 0x00, 0x01, 1, 5, 3, 1,
++};
++static const uint8_t ud_acm_cfg_desc[67] = {
++	9, 2, 67, 0, 2, 1, 0, 0x80, 250,                /* config: 2 interfaces, 500 mA */
++	9, 4, 0, 0, 1, 0x02, 0x02, 0x01, 0,             /* comm interface 0: CDC ACM */
++	5, 0x24, 0x00, 0x10, 0x01,                      /* header, CDC 1.10 */
++	5, 0x24, 0x01, 0x00, 1,                         /* call management: data interface 1 */
++	4, 0x24, 0x02, 0x02,                            /* ACM: line coding + serial state */
++	5, 0x24, 0x06, 0, 1,                            /* union: control 0, data 1 */
++	7, 5, 0x82, 0x03, 16, 0, 9,                     /* ep 0x82 interrupt IN */
++	9, 4, 1, 0, 2, 0x0a, 0x00, 0x00, 0,             /* data interface 1 */
++	7, 5, 0x81, 0x02, 0x00, 0x02, 0,                /* ep 0x81 bulk IN, 512 */
++	7, 5, 0x01, 0x02, 0x00, 0x02, 0,                /* ep 0x01 bulk OUT, 512 */
++};
++static uint8_t ud_line_coding[7] = { 0x00, 0xc2, 0x01, 0x00, 0, 0, 8 };   /* 115200 8N1 */
++
+ /* The host side's MAC (ECM iMACAddress); the phone's own is ..:02 */
+ static const char *const ud_strings[] = {
+ 	NULL, "ios-sweet", "Sweet iOS (USB Ethernet)", "0001", "02005E77EE01",
++	"Sweet iOS (USB serial)",
+ };
+ static const uint8_t ud_phone_mac[ETHER_ADDR_LEN] = { 0x02, 0x00, 0x5e, 0x77, 0xee, 0x02 };
+ 
+@@ -378,6 +445,8 @@ ud_string(unsigned idx, uint8_t *out)
+ 
+ static void ud_rx_arm(void);
+ static void ud_tx_kick_locked(void);
++static void ud_acm_input(const char *p, uint32_t len);
++static void ud_acm_pump(void);
+ static void ud_link_event(bool up);
+ 
+ /* NETWORK_CONNECTION notification: the host brings its link up on it. */
+@@ -413,7 +482,7 @@ ud_configure(void)
+ 	dwc_wr(DALEPENA, dwc_rd(DALEPENA) | (1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT));
+ 	ud.configured = true;
+ 	ud_rx_arm();
+-	printf("SWEET USB: ECM endpoints configured\n");
++	printf("SWEET USB: %s endpoints configured\n", ud.acm ? "serial" : "ECM");
+ }
+ 
+ static void
+@@ -430,14 +499,43 @@ ud_setup(void)
+ 
+ 	printf("SWEET USB: setup %02x %02x %04x %04x len %u\n", type, req, value, index, length);
+ 	ud.data_in = (type & 0x80) != 0;
+-	if ((type & 0x60) == 0x20) {    /* class request (e.g. SET_ETHERNET_PACKET_FILTER) */
++	if ((type & 0x60) == 0x20 && ud.acm) {
++		if (req == 0x20) {              /* SET_LINE_CODING: 7 bytes OUT, accepted */
++			ok = true;
++		} else if (req == 0x21) {       /* GET_LINE_CODING */
++			memcpy(data, ud_line_coding, sizeof(ud_line_coding));
++			n = sizeof(ud_line_coding);
++		} else if (req == 0x22) {       /* SET_CONTROL_LINE_STATE: bit 0 = DTR */
++			bool dtr = (value & 1) != 0;
++			if (dtr && !ud.dtr) {
++				/* port opened: replay the recent log first */
++				uint64_t p = sweet_log_position();
++				ud.log_pos = p > 262144 ? p - 262144 : 0;
++			}
++			ud.dtr = dtr;
++		} else {
++			ok = (length == 0);
++		}
++	} else if ((type & 0x60) == 0x20) {    /* class request (e.g. SET_ETHERNET_PACKET_FILTER) */
+ 		ok = (length == 0);
+ 	} else if ((type & 0x60) != 0) {
+ 		ok = false;
+ 	} else if (req == 6) {          /* GET_DESCRIPTOR */
+ 		switch (value >> 8) {
+-		case 1: memcpy(data, ud_dev_desc, sizeof(ud_dev_desc)); n = sizeof(ud_dev_desc); break;
+-		case 2: memcpy(data, ud_cfg_desc, sizeof(ud_cfg_desc)); n = sizeof(ud_cfg_desc); break;
++		case 1:
++			if (ud.acm) {
++				memcpy(data, ud_acm_dev_desc, sizeof(ud_acm_dev_desc)); n = sizeof(ud_acm_dev_desc);
++			} else {
++				memcpy(data, ud_dev_desc, sizeof(ud_dev_desc)); n = sizeof(ud_dev_desc);
++			}
++			break;
++		case 2:
++			if (ud.acm) {
++				memcpy(data, ud_acm_cfg_desc, sizeof(ud_acm_cfg_desc)); n = sizeof(ud_acm_cfg_desc);
++			} else {
++				memcpy(data, ud_cfg_desc, sizeof(ud_cfg_desc)); n = sizeof(ud_cfg_desc);
++			}
++			break;
+ 		case 3: n = ud_string(value & 0xff, data); ok = n != 0; break;
+ 		default: ok = false; break;
+ 		}
+@@ -457,7 +555,7 @@ ud_setup(void)
+ 	} else if (req == 11) {         /* SET_INTERFACE */
+ 		if (index == 1) {
+ 			ud.data_alt = (uint8_t)value;
+-			if (value == 1 && ud.configured) {
++			if (value == 1 && ud.configured && !ud.acm) {
+ 				ud_notify_connected();
+ 				ud_link_event(true);
+ 			}
+@@ -502,6 +600,11 @@ ud_rx_done(void)
+ 	ud_sync(UD_TRB_RX, 16);
+ 	uint32_t len = UD_FRAME_MAX - (t[2] & 0xffffff);
+ 	ud_sync(UD_RX, UD_FRAME_MAX);
++	if (ud.acm) {
++		ud_acm_input((const char *)(ud.dma + UD_RX), len);
++		ud_rx_arm();
++		return;
++	}
+ 	if (ud.ifp != NULL && len >= ETHER_HDR_LEN && len <= ETHER_MAX_LEN) {
+ 		/*
+ 		 * One mbuf with a 2 KiB cluster holds any frame. (mbuf_allocpacket
+@@ -736,8 +839,19 @@ ud_event(uint32_t ev)
+ 	if (ep == EP_TX && type == 1) {
+ 		lck_mtx_lock(ud.lock);
+ 		ud.tx_busy = false;
+-		ud_tx_kick_locked();
++		if (ud.acm) {
++			if (ud.tx_zlp) {
++				ud.tx_zlp = false;
++				ud.tx_busy = true;
++				ud_start_trb(EP_TX, UD_TRB_TX, UD_TX, 0, TRBCTL_NORMAL);
++			}
++		} else {
++			ud_tx_kick_locked();
++		}
+ 		lck_mtx_unlock(ud.lock);
++		if (ud.acm) {
++			ud_acm_pump();
++		}
+ 		return;
+ 	}
+ 	if (ep > 1) {
+@@ -793,7 +907,9 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ 			}
+ 			dwc_wr(GEVNTCOUNT, count);
+ 		}
+-		if ((++ticks % 30000) == 0) {
++		if (ud.acm) {
++			ud_acm_pump();
++		} else if ((++ticks % 30000) == 0) {
+ 			printf("SWEET USB: ue0 rx %llu tx %llu frames\n", ud.rx_frames, ud.tx_frames);
+ 		}
+ 		ud_sleep_ms(1);
+@@ -807,9 +923,6 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+  * so the boot is included. Nothing here may print (it would feed itself).
+  * Boot-arg sweetusblog=0 disables it.
+  */
+-extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
+-extern uint64_t sweet_log_position(void);
+-
+ static void
+ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+@@ -848,6 +961,349 @@ ud_log_thread(void *arg __unused, wait_result_t wr __unused)
+ 	}
+ }
+ 
++
++/* ---- USB serial (CDC-ACM): output ring, log pump, commands ---- */
++
++#define UD_OUT_SIZE     (64u * 1024u)
++static char ud_out[UD_OUT_SIZE];
++static uint32_t ud_out_head, ud_out_count;     /* ud.lock */
++
++/*
++ * Queue bytes for the host. The command thread waits while the ring is
++ * full; the USB thread (echo) must not wait - it is the one draining it.
++ */
++static void
++ud_out_put(const char *p, uint32_t n, bool wait)
++{
++	while (n > 0) {
++		lck_mtx_lock(ud.lock);
++		uint32_t space = UD_OUT_SIZE - ud_out_count;
++		if (space == 0) {
++			lck_mtx_unlock(ud.lock);
++			if (!wait || !ud.configured || !ud.dtr) {
++				return;         /* nobody reading: drop */
++			}
++			ud_sleep_ms(2);
++			continue;
++		}
++		uint32_t k = n < space ? n : space;
++		for (uint32_t i = 0; i < k; i++) {
++			ud_out[(ud_out_head + ud_out_count + i) % UD_OUT_SIZE] = p[i];
++		}
++		ud_out_count += k;
++		lck_mtx_unlock(ud.lock);
++		p += k;
++		n -= k;
++	}
++}
++
++static void
++ud_out_write(const char *p, uint32_t n)
++{
++	ud_out_put(p, n, true);
++}
++
++static void
++ud_out_str(const char *s)
++{
++	ud_out_write(s, (uint32_t)strlen(s));
++}
++
++static void
++ud_out_fmt(const char *fmt, ...) __printflike(1, 2);
++
++static void
++ud_out_fmt(const char *fmt, ...)
++{
++	char buf[512];
++	va_list ap;
++	va_start(ap, fmt);
++	int n = vsnprintf(buf, sizeof(buf), fmt, ap);
++	va_end(ap);
++	if (n > 0) {
++		ud_out_write(buf, (uint32_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1));
++	}
++}
++
++/* Start the next IN transfer: command output first, then new log bytes. Never prints. */
++static void
++ud_acm_pump(void)
++{
++	lck_mtx_lock(ud.lock);
++	if (!ud.configured || ud.tx_busy || !ud.dtr) {
++		lck_mtx_unlock(ud.lock);
++		return;
++	}
++	char *tx = (char *)(ud.dma + UD_TX);
++	uint32_t n = 0;
++	if (ud_out_count > 0) {
++		n = ud_out_count < UD_TX_MAX ? ud_out_count : UD_TX_MAX;
++		for (uint32_t i = 0; i < n; i++) {
++			tx[i] = ud_out[(ud_out_head + i) % UD_OUT_SIZE];
++		}
++		ud_out_head = (ud_out_head + n) % UD_OUT_SIZE;
++		ud_out_count -= n;
++	} else if (ud.log_on) {
++		n = sweet_log_copy(&ud.log_pos, tx, UD_TX_MAX);
++	}
++	if (n > 0) {
++		ud.tx_busy = true;
++		ud.tx_zlp = (n % 512) == 0;     /* end the transfer with a short packet */
++		ud_start_trb(EP_TX, UD_TRB_TX, UD_TX, n, TRBCTL_NORMAL);
++	}
++	lck_mtx_unlock(ud.lock);
++}
++
++/* Bytes typed on the host: echo, line editing, hand complete lines to the command thread. */
++static void
++ud_acm_input(const char *p, uint32_t len)
++{
++	for (uint32_t i = 0; i < len; i++) {
++		char c = p[i];
++		if (c == '\r' || c == '\n') {
++			if (ud.line_len == 0 || ud.cmd_ready) {
++				continue;
++			}
++			memcpy(ud.cmd, ud.line, ud.line_len);
++			ud.cmd[ud.line_len] = 0;
++			ud.line_len = 0;
++			ud.cmd_ready = true;
++			ud_out_put("\r\n", 2, false);
++		} else if (c == 0x7f || c == 0x08) {
++			if (ud.line_len > 0) {
++				ud.line_len--;
++				ud_out_put("\b \b", 3, false);
++			}
++		} else if (c >= 0x20 && ud.line_len < sizeof(ud.line) - 1) {
++			ud.line[ud.line_len++] = c;
++			ud_out_put(&c, 1, false);
++		}
++	}
++}
++
++static uint32_t
++ud_crc32(uint32_t crc, const uint8_t *p, uint32_t n)
++{
++	crc = ~crc;
++	while (n--) {
++		crc ^= *p++;
++		for (int k = 0; k < 8; k++) {
++			crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
++		}
++	}
++	return ~crc;
++}
++
++static void
++ud_cmd_ls(const char *path)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t dvp = NULLVP;
++	int err = vnode_open(path, FREAD, 0, 0, &dvp, ctx);
++	if (err) {
++		ud_out_fmt("ls %s: error %d\r\n", path, err);
++		return;
++	}
++	if (vnode_vtype(dvp) != VDIR) {
++		off_t size = 0;
++		vnode_size(dvp, &size, ctx);
++		ud_out_fmt("%12lld  %s\r\n", (long long)size, path);
++		vnode_close(dvp, FREAD, ctx);
++		return;
++	}
++	char *buf = kalloc_data(8192, Z_WAITOK);
++	off_t off = 0;
++	unsigned count = 0;
++	for (int rounds = 0; buf != NULL && rounds < 4096; rounds++) {
++		uio_t auio = uio_create(1, off, UIO_SYSSPACE, UIO_READ);
++		if (auio == NULL) {
++			break;
++		}
++		uio_addiov(auio, CAST_USER_ADDR_T(buf), 8192);
++		int eof = 0, num = 0;
++		err = VNOP_READDIR(dvp, auio, 0, &eof, &num, ctx);
++		user_ssize_t got = 8192 - uio_resid(auio);
++		off = uio_offset(auio);
++		uio_free(auio);
++		if (err || got <= 0) {
++			break;
++		}
++		for (user_ssize_t pos = 0; pos + (user_ssize_t)offsetof(struct dirent, d_name) <= got;) {
++			struct dirent *de = (struct dirent *)(void *)(buf + pos);
++			if (de->d_reclen == 0) {
++				break;
++			}
++			char name[MAXNAMLEN + 1];
++			unsigned nl = de->d_namlen < MAXNAMLEN ? de->d_namlen : MAXNAMLEN;
++			memcpy(name, de->d_name, nl);
++			name[nl] = 0;
++			if (strcmp(name, ".") && strcmp(name, "..")) {
++				char full[1024];
++				off_t size = 0;
++				snprintf(full, sizeof(full), "%s/%s", path, name);
++				vnode_t vp = NULLVP;
++				if (de->d_type == DT_REG && vnode_lookup(full, 0, &vp, ctx) == 0) {
++					vnode_size(vp, &size, ctx);
++					vnode_put(vp);
++				}
++				ud_out_fmt("%c %10lld  %s\r\n", de->d_type == DT_DIR ? 'd' : (de->d_type == DT_LNK ? 'l' : '-'),
++				    (long long)size, name);
++				count++;
++			}
++			pos += de->d_reclen;
++		}
++		if (eof) {
++			break;
++		}
++	}
++	if (buf != NULL) {
++		kfree_data(buf, 8192);
++	}
++	vnode_close(dvp, FREAD, ctx);
++	ud_out_fmt("%u entries\r\n", count);
++}
++
++static void
++ud_cmd_get(const char *path)
++{
++	static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int err = vnode_open(path, FREAD, 0, 0, &vp, ctx);
++	if (err) {
++		ud_out_fmt("get %s: error %d\r\n", path, err);
++		return;
++	}
++	off_t size = 0;
++	vnode_size(vp, &size, ctx);
++	uint8_t *buf = kalloc_data(57 * 256, Z_WAITOK);
++	if (buf == NULL) {
++		vnode_close(vp, FREAD, ctx);
++		return;
++	}
++	bool was_on = ud.log_on;
++	ud.log_on = false;                      /* keep the log out of the file */
++	ud_out_fmt("\r\n<<<SWEET-BEGIN %lld %s>>>\r\n", (long long)size, path);
++	uint32_t crc = 0;
++	off_t off = 0;
++	char line[80];
++	while (off < size) {
++		int want = (int)((size - off) < 57 * 256 ? (size - off) : 57 * 256);
++		int resid = 0;
++		err = vn_rdwr(UIO_READ, vp, (caddr_t)buf, want, off, UIO_SYSSPACE, 0,
++		    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		int got = want - resid;
++		if (err || got <= 0) {
++			break;
++		}
++		crc = ud_crc32(crc, buf, (uint32_t)got);
++		for (int i = 0; i < got; i += 57) {
++			int k = got - i < 57 ? got - i : 57, o = 0;
++			for (int j = 0; j < k; j += 3) {
++				uint32_t v = (uint32_t)buf[i + j] << 16;
++				if (j + 1 < k) {
++					v |= (uint32_t)buf[i + j + 1] << 8;
++				}
++				if (j + 2 < k) {
++					v |= buf[i + j + 2];
++				}
++				line[o++] = b64[(v >> 18) & 63];
++				line[o++] = b64[(v >> 12) & 63];
++				line[o++] = j + 1 < k ? b64[(v >> 6) & 63] : '=';
++				line[o++] = j + 2 < k ? b64[v & 63] : '=';
++			}
++			line[o++] = '\r';
++			line[o++] = '\n';
++			ud_out_write(line, (uint32_t)o);
++		}
++		off += got;
++	}
++	ud_out_fmt("<<<SWEET-END %lld %08x err=%d>>>\r\n", (long long)off, crc, err);
++	ud.log_on = was_on;
++	kfree_data(buf, 57 * 256);
++	vnode_close(vp, FREAD, ctx);
++}
++
++static void
++ud_cmd_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	for (;;) {
++		while (!ud.cmd_ready) {
++			ud_sleep_ms(20);
++		}
++		char *c = ud.cmd;
++		while (*c == ' ') {
++			c++;
++		}
++		char *arg = c;
++		while (*arg && *arg != ' ') {
++			arg++;
++		}
++		if (*arg) {
++			*arg++ = 0;
++			while (*arg == ' ') {
++				arg++;
++			}
++		}
++		if (!strcmp(c, "help")) {
++			ud_out_str("commands: help | log on | log off | replay | ls <dir> | get <file> | crash\r\n");
++		} else if (!strcmp(c, "log")) {
++			ud.log_on = strcmp(arg, "off") != 0;
++			ud_out_fmt("log %s\r\n", ud.log_on ? "on" : "off");
++		} else if (!strcmp(c, "replay")) {
++			uint64_t p = sweet_log_position();
++			ud.log_pos = p > (4u << 20) - 4096 ? p - ((4u << 20) - 4096) : 0;
++			ud.log_on = true;
++		} else if (!strcmp(c, "ls")) {
++			ud_cmd_ls(*arg ? arg : "/");
++		} else if (!strcmp(c, "crash")) {
++			ud_cmd_ls("/private/var/mobile/Library/Logs/CrashReporter");
++		} else if (!strcmp(c, "get") && *arg) {
++			ud_cmd_get(arg);
++		} else {
++			ud_out_fmt("unknown command '%s' (try help)\r\n", c);
++		}
++		ud.cmd_ready = false;
++	}
++}
++
++/*
++ * The SMMU must pass the USB stream (sid 0x540, DT iommus <&apps_smmu
++ * 0x540 0>) untranslated: our DMA memory is above 4 GiB. Read-only check.
++ */
++static bool
++ud_smmu_untranslated(void)
++{
++	vm_offset_t g = ml_io_map(0x15000000, 0x100000);
++	if (!g) {
++		return false;
++	}
++	uint32_t scr0 = usb_rd(g, 0x0), idr0 = usb_rd(g, 0x20), idr1 = usb_rd(g, 0x24);
++	unsigned nsmr = idr0 & 0xffu, pgshift = (idr1 & (1u << 31)) ? 16u : 12u;
++	unsigned numpage = 1u << (((idr1 >> 28) & 7u) + 1u);
++	if (nsmr > 128) {
++		nsmr = 128;
++	}
++	for (unsigned i = 0; i < nsmr; i++) {
++		uint32_t smr = usb_rd(g, 0x800 + 4 * i);
++		uint32_t id = smr & 0xffffu, mask = (smr >> 16) & 0x7fffu;
++		if (!(smr & (1u << 31)) || ((id ^ 0x540u) & ~mask & 0xffffu)) {
++			continue;
++		}
++		uint32_t s2cr = usb_rd(g, 0xc00 + 4 * i);
++		unsigned type = (s2cr >> 16) & 3u, cb = s2cr & 0xffu;
++		uint32_t sctlr = 0;
++		if (type == 0 && ((2u * numpage) << pgshift) <= 0x100000u) {
++			sctlr = usb_rd(g + ((vm_offset_t)(numpage + cb) << pgshift), 0x0);
++		}
++		printf("SWEET USB: sid 0x540 smr%u 0x%08x s2cr 0x%08x (type %u cb %u SCTLR 0x%x)\n",
++		    i, smr, s2cr, type, cb, sctlr);
++		return type == 1 || (type == 0 && !(sctlr & 1u));
++	}
++	printf("SWEET USB: sid 0x540 has no SMR (sCR0 0x%08x)\n", scr0);
++	return !(scr0 & (1u << 10));
++}
++
+ static void
+ sweet_usb_gadget_start(vm_offset_t dwc)
+ {
+@@ -864,7 +1320,16 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 		return;
+ 	}
+ 	ud.dma_pa = ptoa_64(pn);
+-	ud_if_create();
++	if (ud.acm) {
++		lck_grp_t *grp = lck_grp_alloc_init("sweet_usb", LCK_GRP_ATTR_NULL);
++		ud.lock = lck_mtx_alloc_init(grp, LCK_ATTR_NULL);
++		ud.log_on = true;
++		int lg = 1;
++		PE_parse_boot_argn("sweetusblog", &lg, sizeof(lg));
++		ud.log_on = lg != 0;
++	} else {
++		ud_if_create();
++	}
+ 
+ 	/* Device controller soft reset (PHY and global setup stay as ABL left them). */
+ 	dwc_wr(DCTL, DCTL_CSFTRST);
+@@ -922,9 +1387,12 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 	if (kernel_thread_start(ud_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
++	if (ud.acm && kernel_thread_start(ud_cmd_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
+ 	int livelog = 1;
+ 	PE_parse_boot_argn("sweetusblog", &livelog, sizeof(livelog));
+-	if (livelog && ud.ifp != NULL && kernel_thread_start(ud_log_thread, NULL, &thread) == KERN_SUCCESS) {
++	if (livelog && !ud.acm && ud.ifp != NULL && kernel_thread_start(ud_log_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
+ }
