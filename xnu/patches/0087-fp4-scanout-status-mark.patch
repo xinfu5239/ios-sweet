@@ -1,0 +1,126 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 0b1a046..4788000 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -161,6 +161,9 @@ public:
+ 	uint32_t      fScanDelayTicks;
+ 	uint64_t      fScanFlips, fScanCopies, fScanBusy;
+ 	uint32_t      fScanLogged;
++	bool          fScanMark;      /* boot-arg sweetscanoutmark=1: status square */
++	uint32_t      fScanReason;    /* why the last frame was copied (see markColor) */
++	uint32_t      fMarkPhase;
+ 	uint8_t       fShown[SWEET_FB_SWAP_REC_SIZE];       /* frame on screen */
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+@@ -171,6 +174,7 @@ public:
+ 	void copyLayers(const uint8_t *rec);
+ 	int scanout(const uint8_t *rec);
+ 	int scanSlot(SweetSurface *s);
++	void drawMark(uintptr_t topLeft, uint32_t rowBytes, uint32_t color);
+ };
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+@@ -256,6 +260,9 @@ AppleCLCD::start(IOService *provider)
+ 		}
+ 		fScanDelayTicks = delay_s * 60u;
+ 		fScan = fScanSlots > 0;
++		uint32_t mark = 0;
++		PE_parse_boot_argn("sweetscanoutmark", &mark, sizeof(mark));
++		fScanMark = mark != 0;
+ 		sweet_console_panic_hook = sweet_scanout_panic;
+ 		IOLog("SWEET FB: direct scanout on (%u surface slots, first flip %u s after the first swap)\n",
+ 		    fScanSlots, delay_s);
+@@ -399,6 +406,19 @@ static uint32_t sweet_fb_reject_logged;
+ 	} \
+ } while (0)
+ 
++/* 32x32 status square below the status bar, right side (panel coordinates). */
++void
++AppleCLCD::drawMark(uintptr_t topLeft, uint32_t rowBytes, uint32_t color)
++{
++	const uint32_t x0 = fWidth - 80, y0 = 120;
++	for (uint32_t y = y0; y < y0 + 32; y++) {
++		uint32_t *row = (uint32_t *)(topLeft + (uint64_t)y * rowBytes + (uint64_t)x0 * 4);
++		for (uint32_t x = 0; x < 32; x++) {
++			row[x] = color;
++		}
++	}
++}
++
+ /* Slot holding surface s (mapped for the display), or -1. */
+ int
+ AppleCLCD::scanSlot(SweetSurface *s)
+@@ -504,6 +524,7 @@ AppleCLCD::scanout(const uint8_t *rec)
+ 		if ((mask & (1u << l)) && get32(rec, 0x54 + 4 * l) != 0) {
+ 			if (layer >= 0) {
+ 				SCAN_REJECT("layers mask %#x\n", mask);
++				fScanReason = 1;
+ 				return EINVAL;
+ 			}
+ 			layer = (int)l;
+@@ -518,6 +539,7 @@ AppleCLCD::scanout(const uint8_t *rec)
+ 	}
+ 	if (s == fSurface) {
+ 		s->release();       /* drawn straight into the panel memory */
++		fScanReason = 8;
+ 		return EINVAL;
+ 	}
+ 	const uint8_t *a = rec + 0x64 + 16 * layer;
+@@ -537,24 +559,34 @@ AppleCLCD::scanout(const uint8_t *rec)
+ 	int32_t srcX = sx + (fOffX - dx), srcY = sy + (fOffY - dy);
+ 	uint64_t need = (uint64_t)s->offset + (uint64_t)(srcY + (int32_t)fHeight) * s->bytesPerRow;
+ 	int r = EINVAL;
++	fScanReason = 7;
+ 	if (aw != w || ah != h || dx > fOffX || dy > fOffY ||
+ 	    dx + w < fOffX + (int32_t)fWidth || dy + h < fOffY + (int32_t)fHeight) {
+ 		SCAN_REJECT("layer %d a %d,%d %dx%d b %d,%d %dx%d does not cover the panel 1:1\n",
+ 		    layer, sx, sy, aw, ah, dx, dy, w, h);
++		fScanReason = 2;
+ 	} else if (srcX < 0 || srcY < 0 || srcX + (int32_t)fWidth > (int32_t)s->width ||
+ 	    srcY + (int32_t)fHeight > (int32_t)s->height) {
+ 		SCAN_REJECT("surface %u %ux%u too small for crop %d,%d\n", s->id, s->width, s->height,
+ 		    srcX, srcY);
++		fScanReason = 3;
+ 	} else if (s->bytesPerElement != 4 || s->elementWidth != 1 || s->elementHeight != 1 ||
+ 	    s->pixelFormat != SWEET_FB_FORMAT_BGRA || (s->bytesPerRow & 15) || (s->offset & 63) ||
+ 	    s->memory == NULL || need > s->memory->getLength()) {
+ 		SCAN_REJECT("surface %u fmt %#x bpe %u bpr %u offset %u\n", s->id, s->pixelFormat,
+ 		    s->bytesPerElement, s->bytesPerRow, s->offset);
++		fScanReason = 4;
+ 	} else if (sweet_scanout_pending()) {
+ 		r = EBUSY;
+ 	} else {
+ 		int slot = scanSlot(s);
++		fScanReason = slot >= 0 ? 6 : 5;
+ 		if (slot >= 0) {
++			if (fScanMark && s->kernelAddress() != 0) {
++				fMarkPhase ^= 1;
++				drawMark(s->kernelAddress() + s->offset + (uint64_t)srcY * s->bytesPerRow +
++				    (uint64_t)srcX * 4, s->bytesPerRow, fMarkPhase ? 0xff00ff00u : 0xff0000ffu);
++			}
+ 			ScanSlot *sl = &fSlots[slot];
+ 			/* The pipe reads DRAM: clean the visible rows out of the CPU caches. */
+ 			uint64_t start = (uint64_t)s->offset + (uint64_t)srcY * s->bytesPerRow;
+@@ -630,6 +662,22 @@ AppleCLCD::present(const uint8_t *rec)
+ 		fScanCopies++;
+ 	}
+ 	copyLayers(rec);
++	if (fScanMark) {
++		/* Copied frame: color says why (gray = not tried yet / panel surface,
++		 * red = several layers, orange = scaled or not covering the panel,
++		 * yellow = surface too small, white = format, magenta = surface not
++		 * mappable (not contiguous), cyan = flip refused). Brightness alternates
++		 * every presented frame; green/blue = flipped (drawn into the surface). */
++		static const uint32_t colors[9] = {0xff808080u, 0xffff0000u, 0xffff8000u, 0xffffff00u,
++			                           0xffffffffu, 0xffff00ffu, 0xff00ffffu, 0xff808080u, 0xff808080u};
++		uint32_t c = colors[fScanReason < 9 ? fScanReason : 0];
++		fMarkPhase ^= 1;
++		if (fMarkPhase) {
++			c = 0xff000000u | ((c >> 1) & 0x7f7f7fu);
++		}
++		drawMark(fPixels, fRowBytes, c);
++	}
++	fScanReason = 0;
+ 	memcpy(fShown, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	if (fScanOn) {
+ 		sweet_scanout_restore();
