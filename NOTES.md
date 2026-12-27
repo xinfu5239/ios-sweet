@@ -15,6 +15,9 @@
   Next: display scanout straight from the iOS surface (no 10 MB memcpy per frame), IRQ touch,
   resume handling; later haptics (AW8695), then DSP boot (needed for both audio and Wi-Fi).
   Patch 0086 (in test): direct scanout + AW8695 boot buzz, see docs/FP4.md.
+  0090 (in test): USB serial (CDC-ACM, VID 1209 PID 0002) with boot-arg sweetusb=3: live kernel log on a COM port,
+  commands help/log on|off/replay/ls/get/crash; PC tool tools/sweet-serial.py (pyserial). Gadget starts only if
+  SMMU sid 0x540 is untranslated (DMA is above 4 GiB). FP4 GCC USB offsets from gcc-sm6350.c.
   Kernel download: the artifact blob host is blocked from the agent workspace; run
   `gh workflow run kernel-to-branch.yml --ref fp4 -f run_id=<xnu run>` then `git fetch origin kernel-<run>`.
   That branch holds ONLY kernel.development.sweet + SHA256SUMS (user approved 2026-12-26). Never push
