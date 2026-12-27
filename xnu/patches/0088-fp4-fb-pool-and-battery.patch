@@ -1,0 +1,404 @@
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+index 1981490..95b9cd0 100644
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -86,9 +86,10 @@ sweet_spmi_init(void)
+ int
+ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ {
+-	/* Restrict access to the battery blocks; keys retain their own lanes. */
++	/* Restrict access to the battery blocks; keys retain their own lanes.
++	 * SID 0: PM6150 (sweet); SID 2: PM7250B (FP4 charger + fuel gauge). */
+ 	unsigned peripheral = addr >> 8;
+-	if (!sp_ready || !out || sid != 0 || addr > 0xffffu ||
++	if (!sp_ready || !out || (sid != 0 && sid != 2) || addr > 0xffffu ||
+ 	    (peripheral != 0x10 && peripheral != 0x11 && peripheral != 0x12 &&
+ 	    peripheral != 0x13 && peripheral != 0x48)) {
+ 		return -1;
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 9969739..05beb46 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -3,6 +3,13 @@
+  * sweetbattery=1: read-only PM6150 polling every 30 seconds; voltage-derived
+  * SOC is an UNCALIBRATED estimate, not a replacement for the Linux QG algo.
+  * See report.md for binary evidence, register provenance and integration.
++ *
++ * FP4: the fuel gauge (QG @0x4800) and charger (SMB5 @0x1000..) live in the
++ * PM7250B at SPMI SID 2 (live DT qcom,pm7250b@2; PM6350 at SID 0 has none);
++ * the SID is picked by finding the QG peripheral type 0x0d. Battery
++ * fp4-veken_v4, 3905 mAh, 4.40 V. Charge is coulomb-counted from the QG
++ * current between polls, seeded from the voltage curve and pulled toward it
++ * while the battery is near rest (|I| < 80 mA).
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <device/device_types.h> /* io_buf_ptr_t for private OSKext headers */
+@@ -12,6 +19,7 @@
+ #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+ #include <libkern/c++/OSCollectionIterator.h>
+ #include <pexpert/pexpert.h>
++#include <kern/clock.h>
+ /* bsd/dev/sweet_spmi.c */
+ extern "C" int sweet_spmi_init(void);
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+@@ -28,6 +36,11 @@ private:
+ 	IOTimerEventSource *fTimer;
+ 	bool fTimerAdded, fRunning, fReal;
+ 	int fLastMode;
++	unsigned fSid, fCap;          /* PMIC SID with the QG, capacity in mAh */
++	bool fHaveCharge;
++	int64_t fCharge;              /* uAh, coulomb counted */
++	uint64_t fLastTime;           /* mach absolute time of the last sample */
++	unsigned fLogged;
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+ 	void publish(unsigned percent, unsigned mv, int ma, bool external,
+@@ -35,8 +48,9 @@ private:
+ 	void poll(void);
+ 	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
+ 	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
+-	static bool readWord(unsigned address, uint16_t *value);
+-	static unsigned estimatePercent(unsigned mv);
++	bool readWord(unsigned address, uint16_t *value);
++	unsigned estimatePercent(unsigned mv);
++	unsigned countCharge(unsigned mv, int ma, bool currentValid, bool full);
+ };
+ OSDefineMetaClassAndStructors(SweetBattery, IOPMPowerSource);
+ 
+@@ -52,6 +66,12 @@ SweetBattery::init(OSDictionary *dictionary)
+ 	fLoop = NULL;
+ 	fTimer = NULL;
+ 	fTimerAdded = fRunning = fReal = false;
++	fSid = 0;
++	fCap = 5020;
++	fHaveCharge = false;
++	fCharge = 0;
++	fLastTime = 0;
++	fLogged = 0;
+ 	if (dictionary) {
+ 		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
+ 		if (!it) {
+@@ -101,11 +121,11 @@ void
+ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+     bool capable, bool charging, bool full, bool measured, bool currentValid)
+ {
+-	/* Use consistent mAh units (DT nominal=5020). powerd computes C*100/M. */
+-	const unsigned capacity = (5020u * percent + 50u) / 100u;
++	/* Use consistent mAh units (DT nominal). powerd computes C*100/M. */
++	const unsigned capacity = (fCap * percent + 50u) / 100u;
+ 	setBatteryInstalled(true);
+ 	setCurrentCapacity(capacity);
+-	setMaxCapacity(5020);
++	setMaxCapacity(fCap);
+ 	setExternalConnected(external);
+ 	setExternalChargeCapable(capable);
+ 	setIsCharging(charging);
+@@ -119,8 +139,8 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	putBool("FullyCharged", full);
+ 	putBool("AppleRawExternalConnected", external);
+ 	putNumber("AppleRawCurrentCapacity", capacity);
+-	putNumber("AppleRawMaxCapacity", 5020);
+-	putNumber("DesignCapacity", 5020);
++	putNumber("AppleRawMaxCapacity", fCap);
++	putNumber("DesignCapacity", fCap);
+ 	putNumber("InstantAmperage", (UInt32)ma);
+ 	/* iOS battery convention: centidegrees C; fixed 25 C, NOT measured. */
+ 	putNumber("Temperature", 2500);
+@@ -137,7 +157,7 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 		const char *keys[] = {kIOBatteryCurrentChargeKey, kIOBatteryCapacityKey,
+ 		    kIOBatteryVoltageKey, kIOBatteryAmperageKey, kIOBatteryCycleCountKey,
+ 		    kIOBatteryFlagsKey};
+-		UInt32 values[] = {capacity, 5020, mv, (UInt32)ma, 0,
++		UInt32 values[] = {capacity, fCap, mv, (UInt32)ma, 0,
+ 		    (UInt32)(kIOBatteryInstalled | (external ? kIOBatteryChargerConnect : 0) |
+ 		    (charging ? kIOBatteryCharge : 0))};
+ 		for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+@@ -154,7 +174,8 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+ 	int mode = measured ? 1 : 0;
+ 	if (mode != fLastMode) {
+ 		IOLog("SWEET BATTERY: %s, %u%% %umV external=%d charging=%d\n",
+-		    measured ? "PM6150 / estimated SOC" : "static fallback",
++		    measured ? (fSid == 2 ? "PM7250B / estimated SOC" : "PM6150 / estimated SOC") :
++		    "static fallback",
+ 		    percent, mv, external, charging);
+ 		fLastMode = mode;
+ 	}
+@@ -169,8 +190,8 @@ SweetBattery::readWord(unsigned address, uint16_t *value)
+ 	uint16_t previous = 0;
+ 	for (unsigned attempt = 0; attempt < 4; ++attempt) {
+ 		uint8_t lo, hi;
+-		if (sweet_spmi_read(0, address, &lo) ||
+-		    sweet_spmi_read(0, address + 1, &hi)) {
++		if (sweet_spmi_read(fSid, address, &lo) ||
++		    sweet_spmi_read(fSid, address + 1, &hi)) {
+ 			return false;
+ 		}
+ 		uint16_t next = (uint16_t)((unsigned)lo | ((unsigned)hi << 8));
+@@ -188,13 +209,20 @@ SweetBattery::estimatePercent(unsigned mv)
+ {
+ 	/* Generic single-cell curve, intentionally NOT advertised as QG SOC.
+ 	 * Load sag, temperature, aging and charging introduce large errors. */
+-	static const unsigned volts[] = {3400, 3500, 3600, 3700, 3800, 3900,
++	static const unsigned volts_s[] = {3400, 3500, 3600, 3700, 3800, 3900,
+ 	    4000, 4100, 4200, 4350};
+-	static const unsigned soc[] = {1, 5, 10, 20, 40, 60, 75, 85, 93, 100};
++	static const unsigned soc_s[] = {1, 5, 10, 20, 40, 60, 75, 85, 93, 100};
++	/* 4.40 V cell (FP4): typical rest curve. */
++	static const unsigned volts_f[] = {3400, 3550, 3650, 3720, 3770, 3810,
++	    3850, 3910, 3980, 4060, 4160, 4330};
++	static const unsigned soc_f[] = {1, 5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100};
++	const unsigned *volts = fSid == 2 ? volts_f : volts_s;
++	const unsigned *soc = fSid == 2 ? soc_f : soc_s;
++	const unsigned n = fSid == 2 ? 12u : 10u;
+ 	if (mv <= volts[0]) {
+ 		return soc[0];
+ 	}
+-	for (unsigned i = 1; i < sizeof(volts) / sizeof(volts[0]); ++i) {
++	for (unsigned i = 1; i < n; ++i) {
+ 		if (mv < volts[i]) {
+ 			return soc[i - 1] + (mv - volts[i - 1]) * (soc[i] - soc[i - 1]) /
+ 			       (volts[i] - volts[i - 1]);
+@@ -203,20 +231,56 @@ SweetBattery::estimatePercent(unsigned mv)
+ 	return 100;
+ }
+ 
++unsigned
++SweetBattery::countCharge(unsigned mv, int ma, bool currentValid, bool full)
++{
++	const int64_t cap = (int64_t)fCap * 1000;
++	unsigned est = estimatePercent(mv);
++	uint64_t now = mach_absolute_time();
++	if (!fHaveCharge) {
++		fCharge = cap * est / 100;
++		fHaveCharge = true;
++	} else if (currentValid) {
++		uint64_t ns = 0;
++		absolutetime_to_nanoseconds(now - fLastTime, &ns);
++		if (ns > 600ull * NSEC_PER_SEC) {
++			ns = 600ull * NSEC_PER_SEC;   /* slept or stalled: don't extrapolate */
++		}
++		fCharge += (int64_t)ma * (int64_t)(ns / 1000000ull) / 3600;   /* mA*ms -> uAh */
++		if (ma > -80 && ma < 80) {
++			fCharge += (cap * est / 100 - fCharge) / 8;
++		}
++	} else {
++		fCharge = cap * est / 100;
++	}
++	fLastTime = now;
++	if (full) {
++		fCharge = cap;
++	}
++	if (fCharge > cap) {
++		fCharge = cap;
++	}
++	if (fCharge < 0) {
++		fCharge = 0;
++	}
++	unsigned p = (unsigned)((fCharge * 100 + cap / 2) / cap);
++	return p < 1 ? 1 : (p > 100 ? 100 : p);
++}
++
+ void
+ SweetBattery::poll(void)
+ {
+ 	uint8_t type, present, usb, path, charger, error, temperature;
+ 	uint16_t rawVoltage;
+ 	bool valid = fReal &&
+-	    !sweet_spmi_read(0, 0x4804, &type) && type == 0x0d &&
+-	    !sweet_spmi_read(0, 0x4808, &present) && (present & 1u) &&
++	    !sweet_spmi_read(fSid, 0x4804, &type) && type == 0x0d &&
++	    !sweet_spmi_read(fSid, 0x4808, &present) && (present & 1u) &&
+ 	    readWord(0x48c0, &rawVoltage) && rawVoltage != 0x8000 &&
+-	    !sweet_spmi_read(0, 0x1310, &usb) &&
+-	    !sweet_spmi_read(0, 0x110b, &path) &&
+-	    !sweet_spmi_read(0, 0x1006, &charger) &&
+-	    !sweet_spmi_read(0, 0x1007, &error) &&
+-	    !sweet_spmi_read(0, 0x100d, &temperature);
++	    !sweet_spmi_read(fSid, 0x1310, &usb) &&
++	    !sweet_spmi_read(fSid, 0x110b, &path) &&
++	    !sweet_spmi_read(fSid, 0x1006, &charger) &&
++	    !sweet_spmi_read(fSid, 0x1007, &error) &&
++	    !sweet_spmi_read(fSid, 0x100d, &temperature);
+ 	unsigned mv = valid ? (unsigned)(((uint64_t)rawVoltage * 194637u) / 1000000u) : 0;
+ 	/* Zero, reset, floating, or implausible data cannot become 0% battery. */
+ 	valid = valid && mv >= 2800 && mv <= 4600;
+@@ -234,7 +298,7 @@ SweetBattery::poll(void)
+ 	int ma = 0;
+ 	uint8_t subtype;
+ 	uint16_t rawCurrent;
+-	bool currentValid = !sweet_spmi_read(0, 0x4805, &subtype) &&
++	bool currentValid = !sweet_spmi_read(fSid, 0x4805, &subtype) &&
+ 	    (subtype == 3 || subtype == 4) && readWord(0x48c2, &rawCurrent) &&
+ 	    rawCurrent != 0x8000;
+ 	if (currentValid) {
+@@ -242,8 +306,14 @@ SweetBattery::poll(void)
+ 		/* Linux: negative=charging; IOPMPowerSource: positive=charging, mA. */
+ 		ma = (int)(-((int64_t)signedRaw * (subtype == 3 ? 152588 : 305176)) / 1000000);
+ 	}
+-	publish(full ? 100 : estimatePercent(mv), mv, ma, external, capable,
+-	    charging, full, true, currentValid);
++	unsigned percent = countCharge(mv, ma, currentValid, full);
++	if (fLogged < 6 || (fLogged % 20) == 0) {
++		IOLog("SWEET BATTERY: sid %u %umV %dmA (valid %d) ext=%d chg=%d state=%u full=%d -> %u%% (voltage curve %u%%)\n",
++		    fSid, mv, ma, currentValid, external, charging, state, full, percent,
++		    estimatePercent(mv));
++	}
++	fLogged++;
++	publish(percent, mv, ma, external, capable, charging, full, true, currentValid);
+ }
+ 
+ void
+@@ -265,6 +335,22 @@ SweetBattery::start(IOService *provider)
+ 	int real = 0;
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+ 	fReal = real == 1 && sweet_spmi_init() == 0;
++	if (fReal) {
++		/* FP4: QG in the PM7250B (SID 2); sweet: PM6150 (SID 0). */
++		static const unsigned sids[] = {2, 0};
++		bool found = false;
++		for (unsigned i = 0; i < 2 && !found; ++i) {
++			uint8_t type = 0;
++			if (!sweet_spmi_read(sids[i], 0x4804, &type) && type == 0x0d) {
++				fSid = sids[i];
++				fCap = sids[i] == 2 ? 3905u : 5020u;
++				found = true;
++			}
++		}
++		IOLog("SWEET BATTERY: fuel gauge %s (sid %u, %u mAh)\n", found ? "found" : "NOT found",
++		    fSid, fCap);
++		fReal = found;
++	}
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+ 	poll();
+ 	if (fReal) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 4788000..6ec983e 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -61,6 +61,8 @@ void sweet_scanout_panic(void);
+ void sweet_scanout_clean(uint64_t pa, uint64_t len);
+ unsigned sweet_scanout_slots(void);
+ int sweet_scanout_pending(void);
++int sweet_scanout_iommu(void);
++unsigned sweet_surface_reserve_contig(unsigned count, uint32_t size);   /* SweetSurface.cpp */
+ }
+ 
+ #if defined(SWEET)
+@@ -260,6 +262,13 @@ AppleCLCD::start(IOService *provider)
+ 		}
+ 		fScanDelayTicks = delay_s * 60u;
+ 		fScan = fScanSlots > 0;
++		if (fScan && !sweet_scanout_iommu()) {
++			/* Untranslated display stream: reserve contiguous framebuffers
++			 * now, while memory is unfragmented (CA triple-buffers). */
++			uint32_t need = ((fLogicalW * 4 + 255) & ~255u) * fLogicalH;
++			unsigned got = sweet_surface_reserve_contig(4, need > (12u << 20) ? need : (12u << 20));
++			IOLog("SWEET FB: %u contiguous framebuffers reserved\n", got);
++		}
+ 		uint32_t mark = 0;
+ 		PE_parse_boot_argn("sweetscanoutmark", &mark, sizeof(mark));
+ 		fScanMark = mark != 0;
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index 3c58b9f..a1b2579 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -80,6 +80,77 @@ static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
+ 
+ OSDefineMetaClassAndStructors(SweetSurface, OSObject);
+ 
++/*
++ * Framebuffer pool for direct scanout on the FP4: the MDP stream is
++ * untranslated, so a surface the display pipe reads must be one physically
++ * contiguous block below 4 GiB. Such blocks are reserved once at boot (by
++ * AppleCLCD, before memory fragments) and lent to framebuffer-sized
++ * surfaces; a surface returns its block when freed.
++ */
++#define SWEET_FBPOOL_MAX 8
++static IOBufferMemoryDescriptor *sweet_fbpool_mem[SWEET_FBPOOL_MAX];
++static volatile UInt32 sweet_fbpool_busy[SWEET_FBPOOL_MAX];
++static unsigned sweet_fbpool_count;
++static uint32_t sweet_fbpool_size;
++
++extern "C" unsigned
++sweet_surface_reserve_contig(unsigned count, uint32_t size)
++{
++	size = (uint32_t)round_page(size);
++	for (unsigned i = 0; i < count && sweet_fbpool_count < SWEET_FBPOOL_MAX; i++) {
++		IOBufferMemoryDescriptor *m = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous,
++		    size, 0xffffc000ULL);
++		if (m == NULL) {
++			IOLog("SWEET SURF: framebuffer pool: block %u of %u MB not available\n", i, size >> 20);
++			break;
++		}
++		IOByteCount len = 0;
++		addr64_t pa = m->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
++		if (pa == 0 || len < size || pa + size > 0x100000000ULL) {
++			IOLog("SWEET SURF: framebuffer pool: block %u at %#llx len %#llx unusable\n", i,
++			    (uint64_t)pa, (uint64_t)len);
++			m->release();
++			break;
++		}
++		sweet_fbpool_mem[sweet_fbpool_count] = m;
++		sweet_fbpool_busy[sweet_fbpool_count] = 0;
++		sweet_fbpool_count++;
++		IOLog("SWEET SURF: framebuffer pool block %u: %u MB contiguous at %#llx\n", i,
++		    size >> 20, (uint64_t)pa);
++	}
++	if (sweet_fbpool_count != 0) {
++		sweet_fbpool_size = size;
++	}
++	return sweet_fbpool_count;
++}
++
++static IOBufferMemoryDescriptor *
++sweet_fbpool_take(uint32_t size)
++{
++	if (size > sweet_fbpool_size || size < sweet_fbpool_size / 2) {
++		return NULL;
++	}
++	for (unsigned i = 0; i < sweet_fbpool_count; i++) {
++		if (OSCompareAndSwap(0, 1, &sweet_fbpool_busy[i])) {
++			sweet_fbpool_mem[i]->retain();
++			return sweet_fbpool_mem[i];
++		}
++	}
++	return NULL;
++}
++
++static void
++sweet_fbpool_give(IOMemoryDescriptor *m)
++{
++	for (unsigned i = 0; i < sweet_fbpool_count; i++) {
++		if (sweet_fbpool_mem[i] == m) {
++			OSCompareAndSwap(1, 0, &sweet_fbpool_busy[i]);
++			return;
++		}
++	}
++}
++
+ void
+ SweetSurface::free()
+ {
+@@ -87,6 +158,9 @@ SweetSurface::free()
+ 		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
+ 	}
+ 	OSSafeReleaseNULL(kernelMap);
++	if (memory != NULL) {
++		sweet_fbpool_give(memory);
++	}
+ 	OSSafeReleaseNULL(memory);
+ 	OSSafeReleaseNULL(state);
+ 	OSObject::free();
+@@ -691,7 +765,10 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 		IOBufferMemoryDescriptor *mem = NULL;
+ 		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+ 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
+-			if (s->allocSize >= 8 * 1024 * 1024 && sweet_scanout_slots() != 0 &&
++			if (s->pixelFormat == 0x42475241u && s->planeCount <= 1) {
++				mem = sweet_fbpool_take(s->allocSize);
++			}
++			if (mem == NULL && s->allocSize >= 8 * 1024 * 1024 && sweet_scanout_slots() != 0 &&
+ 			    !sweet_scanout_iommu()) {
+ 				/* Untranslated display stream: a framebuffer-sized surface the
+ 				 * pipe can scan out must be contiguous and below 4 GiB. */
