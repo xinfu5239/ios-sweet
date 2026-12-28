@@ -1,0 +1,253 @@
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index 7498f2c..d2aad64 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -63,7 +63,7 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ void sweet_usb_probe(void);
+ static void sweet_usb_gadget_start(vm_offset_t dwc);
+-static bool ud_smmu_untranslated(void);
++static bool ud_smmu_setup(void);
+ static void ud_set_acm(bool on);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern uint32_t sweet_log_copy(uint64_t *pos, char *out, uint32_t max);
+@@ -144,10 +144,6 @@ sweet_usb_probe(void)
+ 	    usb_rd(dwc, 0xc404), usb_rd(dwc, 0xc400), usb_rd(dwc, 0xc408), usb_rd(dwc, 0xc40c),
+ 	    usb_rd(dwc, 0xc140));
+ 	if (enabled >= 2) {
+-		if (!ud_smmu_untranslated()) {
+-			printf("SWEET USB: USB stream is translated by the SMMU; gadget not started\n");
+-			return;
+-		}
+ 		ud_set_acm(enabled == 3);
+ 		sweet_usb_gadget_start(dwc);
+ 	}
+@@ -252,6 +248,7 @@ static struct {
+ 	vm_offset_t dwc;
+ 	vm_offset_t dma;
+ 	uint64_t    dma_pa;
++	uint64_t    dma_dev;        /* address the controller uses (IOVA or PA) */
+ 	uint32_t    evt_pos;
+ 	int         sleep_chan;
+ 	enum { EP0_SETUP, EP0_DATA, EP0_WAIT_STATUS2, EP0_WAIT_STATUS3, EP0_STATUS } state;
+@@ -341,7 +338,7 @@ static void
+ ud_start_trb(unsigned ep, uint32_t trb, uint32_t buf, uint32_t len, uint32_t ctl)
+ {
+ 	volatile uint32_t *t = (volatile uint32_t *)(ud.dma + trb);
+-	uint64_t bpa = ud.dma_pa + buf;
++	uint64_t bpa = ud.dma_dev + buf;
+ 
+ 	t[0] = (uint32_t)bpa;
+ 	t[1] = (uint32_t)(bpa >> 32);
+@@ -351,7 +348,7 @@ ud_start_trb(unsigned ep, uint32_t trb, uint32_t buf, uint32_t len, uint32_t ctl
+ 	if (len) {
+ 		ud_sync(buf, len);
+ 	}
+-	uint64_t tpa = ud.dma_pa + trb;
++	uint64_t tpa = ud.dma_dev + trb;
+ 	ud_epcmd(ep, DEPCMD_STARTTRANSFER, (uint32_t)(tpa >> 32), (uint32_t)tpa, 0);
+ }
+ 
+@@ -1280,40 +1277,153 @@ ud_cmd_thread(void *arg __unused, wait_result_t wr __unused)
+ }
+ 
+ /*
+- * The SMMU must pass the USB stream (sid 0x540, DT iommus <&apps_smmu
+- * 0x540 0>) untranslated: our DMA memory is above 4 GiB. Read-only check.
++ * USB DMA through the apps SMMU. The USB stream (sid 0x540, DT iommus
++ * <&apps_smmu 0x540 0>) has no stream match entry after ABL, and unmatched
++ * streams fault (sCR0.USFCFG; seen on FP4 2026-12-28: "sid 0x540 has no
++ * SMR (sCR0 0x002d0496)"), so a DMA would be an aggre NoC error -> 900E.
++ * Same scheme as the GPI in sweet_touch.c: our own stage-1 context bank
++ * (a bank no visible SMR uses, with translation off, quiet for 50 ms once
++ * turned on), 4 GiB IOVA, UD_IOVA -> our DMA area, then an SMR for 0x540.
++ * S2CR bypass is not available (reads back as fault under the hypervisor).
+  */
++#define UD_SID          0x540u
++#define UD_IOVA         0x200000u
++
+ static bool
+-ud_smmu_untranslated(void)
++ud_smmu_setup(void)
+ {
+ 	vm_offset_t g = ml_io_map(0x15000000, 0x100000);
+ 	if (!g) {
+ 		return false;
+ 	}
+ 	uint32_t scr0 = usb_rd(g, 0x0), idr0 = usb_rd(g, 0x20), idr1 = usb_rd(g, 0x24);
+-	unsigned nsmr = idr0 & 0xffu, pgshift = (idr1 & (1u << 31)) ? 16u : 12u;
++	unsigned nsmr = idr0 & 0xffu, ncb = idr1 & 0xffu;
++	unsigned pgshift = (idr1 & (1u << 31)) ? 16u : 12u;
+ 	unsigned numpage = 1u << (((idr1 >> 28) & 7u) + 1u);
+-	if (nsmr > 128) {
+-		nsmr = 128;
++	if (scr0 & 1u) {
++		ud.dma_dev = ud.dma_pa;
++		printf("SWEET USB: smmu CLIENTPD: untranslated\n");
++		return true;
++	}
++	if (((2u * numpage) << pgshift) > 0x100000u) {
++		printf("SWEET USB: smmu space larger than mapped\n");
++		return false;
+ 	}
++	nsmr = nsmr > 128 ? 128 : nsmr;
++	ncb = ncb > 128 ? 128 : ncb;
++	int free_idx = -1;
++	uint32_t used_cb[4] = {0};
+ 	for (unsigned i = 0; i < nsmr; i++) {
+ 		uint32_t smr = usb_rd(g, 0x800 + 4 * i);
+-		uint32_t id = smr & 0xffffu, mask = (smr >> 16) & 0x7fffu;
+-		if (!(smr & (1u << 31)) || ((id ^ 0x540u) & ~mask & 0xffffu)) {
++		if (!(smr & (1u << 31))) {
++			free_idx = (int)i;
+ 			continue;
+ 		}
+ 		uint32_t s2cr = usb_rd(g, 0xc00 + 4 * i);
+-		unsigned type = (s2cr >> 16) & 3u, cb = s2cr & 0xffu;
+-		uint32_t sctlr = 0;
+-		if (type == 0 && ((2u * numpage) << pgshift) <= 0x100000u) {
+-			sctlr = usb_rd(g + ((vm_offset_t)(numpage + cb) << pgshift), 0x0);
++		if (((s2cr >> 16) & 3u) == 0u) {
++			used_cb[(s2cr & 0x7fu) / 32u] |= 1u << ((s2cr & 0x7fu) % 32u);
+ 		}
+-		printf("SWEET USB: sid 0x540 smr%u 0x%08x s2cr 0x%08x (type %u cb %u SCTLR 0x%x)\n",
+-		    i, smr, s2cr, type, cb, sctlr);
+-		return type == 1 || (type == 0 && !(sctlr & 1u));
++		uint32_t id = smr & 0xffffu, mask = (smr >> 16) & 0x7fffu;
++		if (((id ^ UD_SID) & ~mask & 0xffffu) == 0) {
++			unsigned type = (s2cr >> 16) & 3u, cb = s2cr & 0xffu;
++			uint32_t sctlr = type == 0 ? usb_rd(g + ((vm_offset_t)(numpage + cb) << pgshift), 0x0) : 0;
++			printf("SWEET USB: sid 0x540 smr%u 0x%08x s2cr 0x%08x (type %u cb %u SCTLR 0x%x)\n",
++			    i, smr, s2cr, type, cb, sctlr);
++			if (type == 1 || (type == 0 && !(sctlr & 1u))) {
++				ud.dma_dev = ud.dma_pa;
++				return true;
++			}
++			return false;           /* someone else's translation: leave it */
++		}
++	}
++	if (!(scr0 & (1u << 10))) {
++		ud.dma_dev = ud.dma_pa;         /* unmatched streams bypass */
++		printf("SWEET USB: sid 0x540 unmatched, bypass\n");
++		return true;
++	}
++	if (free_idx < 0) {
++		printf("SWEET USB: no free stream match entry\n");
++		return false;
+ 	}
+-	printf("SWEET USB: sid 0x540 has no SMR (sCR0 0x%08x)\n", scr0);
+-	return !(scr0 & (1u << 10));
++	vm_offset_t pt = 0;
++	if (kmem_alloc_contig(kernel_map, &pt, 0x4000, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return false;
++	}
++	uint64_t pt_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)pt));
++	volatile uint64_t *l1 = (volatile uint64_t *)pt;
++	volatile uint64_t *l2 = (volatile uint64_t *)(pt + 0x1000);
++	volatile uint64_t *l3 = (volatile uint64_t *)(pt + 0x2000);
++	l1[(UD_IOVA >> 30) & 511u] = (pt_pa + 0x1000) | 3u;
++	l2[(UD_IOVA >> 21) & 511u] = (pt_pa + 0x2000) | 3u;
++	for (unsigned i = 0; i < UD_SIZE / 0x1000u; i++) {
++		/* page | AF | AP[1] | nG | AttrIndx 0 (Normal NC) */
++		l3[((UD_IOVA >> 12) & 511u) + i] = (ud.dma_pa + 0x1000u * i) |
++		    (1ull << 10) | (1ull << 6) | (1ull << 11) | 3u;
++	}
++	clean_dcache64((addr64_t)pt_pa, 0x3000, TRUE);
++	__asm__ volatile ("dsb sy" ::: "memory");
++
++	vm_offset_t gr1 = g + (1u << pgshift);
++	unsigned f = (unsigned)free_idx;
++	int tried = 0;
++	for (int c = (int)ncb - 2; c >= 3 && tried < 12; --c) {
++		unsigned cb = (unsigned)c;
++		vm_offset_t cbp = g + ((vm_offset_t)(numpage + cb) << pgshift);
++		uint32_t sc = usb_rd(cbp, 0x0);
++		if (((used_cb[cb / 32] >> (cb % 32)) & 1u) || (sc & 1u)) {
++			continue;
++		}
++		++tried;
++		static const uint16_t off[10] = {0x10, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c, 0x0};
++		uint32_t sv[10], sv_cbar = usb_rd(gr1, 4 * cb), sv_cba2r = usb_rd(gr1, 0x800 + 4 * cb);
++		for (unsigned i = 0; i < 10; i++) {
++			sv[i] = usb_rd(cbp, off[i]);
++		}
++#define UWR(b, o, v) do { *(volatile uint32_t *)((b) + (o)) = (v); __asm__ volatile ("dsb sy" ::: "memory"); } while (0)
++		UWR(cbp, 0x0, 0);
++		UWR(gr1, 4 * cb, (1u << 16) | (0xfu << 12) | (3u << 8));     /* S1 trans, S2 bypass */
++		UWR(gr1, 0x800 + 4 * cb, 1u);                                   /* VA64 */
++		UWR(cbp, 0x10, (1u << 0) | (7u << 15));                         /* TCR2: PASIZE 36 */
++		UWR(cbp, 0x20, (uint32_t)pt_pa);
++		UWR(cbp, 0x24, (uint32_t)(pt_pa >> 32));
++		UWR(cbp, 0x28, 0);
++		UWR(cbp, 0x2c, 0);
++		UWR(cbp, 0x30, 32u | (1u << 23));                               /* T0SZ 32, 4K, EPD1 */
++		UWR(cbp, 0x34, 0);
++		UWR(cbp, 0x38, 0x44u);                                          /* MAIR0 attr0 Normal NC */
++		UWR(cbp, 0x3c, 0);
++		UWR(cbp, 0x58, usb_rd(cbp, 0x58));
++		UWR(cbp, 0x618, 0);
++		UWR(cbp, 0x7f0, 0);
++		for (unsigned i = 0; i < 1000 && (usb_rd(cbp, 0x7f4) & 1u); i++) {
++			delay(1);
++		}
++		UWR(cbp, 0x0, (1u << 0) | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 6) | (1u << 12));
++		delay(50000);
++		uint32_t fsr = usb_rd(cbp, 0x58);
++		if (fsr & 0x1feu) {
++			printf("SWEET USB: cb%u busy (FSR 0x%x); restoring\n", cb, fsr);
++			UWR(cbp, 0x0, 0);
++			for (unsigned i = 0; i < 9; i++) {
++				UWR(cbp, off[i], sv[i]);
++			}
++			UWR(gr1, 4 * cb, sv_cbar);
++			UWR(gr1, 0x800 + 4 * cb, sv_cba2r);
++			UWR(cbp, 0x58, usb_rd(cbp, 0x58));
++			UWR(cbp, 0x618, 0);
++			UWR(cbp, 0x0, sv[9]);
++			continue;
++		}
++		UWR(g, 0xc00 + 4 * f, (0u << 16) | cb);                         /* S2CR: translate */
++		UWR(g, 0x800 + 4 * f, (1u << 31) | UD_SID);                     /* SMR: exact sid */
++#undef UWR
++		ud.dma_dev = UD_IOVA;
++		printf("SWEET USB: sid 0x540 -> smr%u cb%u, IOVA 0x%x -> 0x%llx\n", f, cb, UD_IOVA, ud.dma_pa);
++		return true;
++	}
++	printf("SWEET USB: no quiet context bank (tried %d)\n", tried);
++	return false;
+ }
+ 
+ static void
+@@ -1332,6 +1442,10 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 		return;
+ 	}
+ 	ud.dma_pa = ptoa_64(pn);
++	if (!ud_smmu_setup()) {
++		printf("SWEET USB: no SMMU path for the USB stream; gadget not started (no DMA issued)\n");
++		return;
++	}
+ 	if (ud.acm) {
+ 		lck_grp_t *grp = lck_grp_alloc_init("sweet_usb", LCK_GRP_ATTR_NULL);
+ 		ud.lock = lck_mtx_alloc_init(grp, LCK_ATTR_NULL);
+@@ -1355,8 +1469,8 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 		return;
+ 	}
+ 
+-	dwc_wr(GEVNTADRLO, (uint32_t)(ud.dma_pa + UD_EVT));
+-	dwc_wr(GEVNTADRHI, (uint32_t)((ud.dma_pa + UD_EVT) >> 32));
++	dwc_wr(GEVNTADRLO, (uint32_t)(ud.dma_dev + UD_EVT));
++	dwc_wr(GEVNTADRHI, (uint32_t)((ud.dma_dev + UD_EVT) >> 32));
+ 	dwc_wr(GEVNTSIZ, (1u << 31) | UD_EVT_SIZE);     /* interrupt masked: polled */
+ 	dwc_wr(GEVNTCOUNT, dwc_rd(GEVNTCOUNT) & 0xffff);
+ 	ud.evt_pos = 0;
+@@ -1395,7 +1509,8 @@ sweet_usb_gadget_start(vm_offset_t dwc)
+ 	for (i = 0; i < 500 && (dwc_rd(DSTS) & DSTS_DEVCTRLHLT); i++) {
+ 		delay(1000);
+ 	}
+-	printf("SWEET USB: running (DSTS 0x%08x after %d ms), DMA at 0x%llx\n", dwc_rd(DSTS), i, ud.dma_pa);
++	printf("SWEET USB: running (DSTS 0x%08x after %d ms), DMA at 0x%llx (device address 0x%llx)\n",
++	    dwc_rd(DSTS), i, ud.dma_pa, ud.dma_dev);
+ 	if (kernel_thread_start(ud_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
