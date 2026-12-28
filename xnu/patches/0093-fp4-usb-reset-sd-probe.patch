@@ -1,0 +1,776 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 71702c8..ae57967 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -113,6 +113,7 @@ bsd/dev/sweet_cpufreq.c			standard
+ bsd/dev/sweet_scanout.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
++bsd/dev/sweet_sd.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/sweet_rpmh.c b/bsd/dev/sweet_rpmh.c
+index c66b0e4..c219a1e 100644
+--- a/bsd/dev/sweet_rpmh.c
++++ b/bsd/dev/sweet_rpmh.c
+@@ -346,9 +346,16 @@ rh_send(uint32_t address, unsigned mv)
+ int
+ sweet_rpmh_vreg_enable(const char *res, unsigned mv)
+ {
+-	/* Board-specific helper: do not apply PMIC5-LDO policy to arbitrary resources. */
+-	if (!res || strcmp(res, "ldoc11") || mv < 2950 || mv > 3400) {
+-		printf("SWEET RPMH: expected ldoc11 and 2950..3400 mV\n");
++	/*
++	 * Board-specific helper: do not apply PMIC5-LDO policy to arbitrary resources.
++	 * ldoc11: touch, 2.95..3.4 V. ldoe9 / ldoe6: microSD VDD / I/O, the values of
++	 * the FP4 DT (qcom,vdd-voltage-level 2.96 V; vdd-io 1.8 or 2.96 V).
++	 */
++	bool ok = res && ((!strcmp(res, "ldoc11") && mv >= 2950 && mv <= 3400) ||
++	    (!strcmp(res, "ldoe9") && mv == 2960) ||
++	    (!strcmp(res, "ldoe6") && (mv == 2960 || mv == 1800)));
++	if (!ok) {
++		printf("SWEET RPMH: %s %u mV not allowed\n", res ? res : "(null)", mv);
+ 		return EINVAL;
+ 	}
+ 	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
+diff --git a/bsd/dev/sweet_sd.c b/bsd/dev/sweet_sd.c
+new file mode 100644
+index 0000000..af9903f
+--- /dev/null
++++ b/bsd/dev/sweet_sd.c
+@@ -0,0 +1,569 @@
++/*
++ * FP4 microSD (SDHC2 at 0x08804000, "qcom,sdhci-msm-v5"): READ-ONLY probe.
++ *
++ * Boot-arg sweetsd=1 runs this once, in its own thread, a few seconds after
++ * the UFS root is up. It powers the slot, identifies the card and reads a
++ * few blocks with programmed I/O (no DMA, so no SMMU stream 0x560 needed),
++ * then prints what it found. It never sends a command that writes, erases
++ * or locks the card: sd_cmd() refuses every index outside a short list.
++ *
++ * Values from the FP4 live device tree (sdhci@8804000, dumped 2026):
++ *   vdd    = pm6150a L9 (rpmh "ldoe9"), 2.96 V
++ *   vdd-io = pm6150a L6 (rpmh "ldoe6"), 1.8..2.96 V (2.96 V: 3.3 V signalling)
++ *   cd-gpios = <&tlmm 94 GPIO_ACTIVE_LOW>, pull-up
++ *   sdc2 pads: clk 16 mA no pull, cmd/data 10 mA pull-up
++ * GCC from Linux gcc-sm6350.c (sdcc2 ahb CBCR 0x20008, apps CBCR 0x20004,
++ * apps RCG 0x2000c), pads from pinctrl-sm6350.c (SDC2 ctl 0xa2000),
++ * MSM power-control handshake from sdhci-msm.c (v5 offsets 0x240..0x24c).
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
++extern int sweet_rpmh_bcm_vote(const char *const *res, unsigned n);
++void sweet_sd_probe(void);
++
++#define SD_PA           0x08804000u
++#define GCC_PA          0x00100000u
++#define GCC_SIZE        0x00090000u
++#define GCC_SDCC2_APPS_CBCR     0x20004
++#define GCC_SDCC2_AHB_CBCR      0x20008
++#define GCC_SDCC2_CMD_RCGR      0x2000c
++#define GCC_SDCC2_CFG_RCGR      0x20010
++#define CBCR_CLK_OFF            (1u << 31)
++#define TLMM_GPIO94_PA  0x0f15e000u     /* 0x0f100000 + 94 * 0x1000 */
++#define TLMM_SDC2_PA    0x0f1a2000u     /* SDC2_HDRV_PULL_CTL */
++
++/* SDHCI (32-bit accesses only) */
++#define SDHCI_BLOCK     0x04    /* size | count << 16 */
++#define SDHCI_ARG       0x08
++#define SDHCI_CMD       0x0c    /* transfer mode | command << 16 */
++#define SDHCI_RESP(n)   (0x10 + 4 * (n))
++#define SDHCI_BUFFER    0x20
++#define SDHCI_PRESENT   0x24
++#define SDHCI_HOSTCTL   0x28    /* host ctl | power << 8 | gap << 16 | wakeup << 24 */
++#define SDHCI_CLOCK     0x2c    /* clock | timeout << 16 | reset << 24 */
++#define SDHCI_INT       0x30    /* normal | error << 16, write 1 to clear */
++#define SDHCI_INT_EN    0x34
++#define SDHCI_SIG_EN    0x38
++#define SDHCI_CAPS      0x40
++#define SDHCI_CAPS1     0x44
++#define SDHCI_VERSION   0xfc
++#define INT_CMD_DONE    (1u << 0)
++#define INT_XFER_DONE   (1u << 1)
++#define INT_READ_READY  (1u << 5)
++#define INT_ERROR       (1u << 15)
++#define PRES_CMD_INHIBIT (1u << 0)
++#define PRES_DAT_INHIBIT (1u << 1)
++/* MSM vendor registers (v5) */
++#define MSM_VENDOR_SPEC 0x20c
++#define MSM_PWR_STATUS  0x240
++#define MSM_PWR_MASK    0x244
++#define MSM_PWR_CLEAR   0x248
++#define MSM_PWR_CTL     0x24c
++#define MSM_VENDOR_SPEC_POR     0xa9c
++#define MSM_IO_PAD_PWR_SWITCH_EN (1u << 15)
++#define MSM_IO_PAD_PWR_SWITCH    (1u << 16)
++
++/* response types for sd_cmd() */
++#define R_NONE  0x00
++#define R_136   0x09            /* 136-bit, CRC */
++#define R_48    0x1a            /* 48-bit, CRC, index */
++#define R_48B   0x1b            /* 48-bit busy, CRC, index */
++#define R_48NC  0x02            /* 48-bit, no CRC or index (R3) */
++#define F_DATA  0x20
++
++static struct {
++	vm_offset_t hc, gcc;
++	uint32_t rca;
++	bool hc_block;          /* SDHC/SDXC: block addressing */
++	uint64_t sectors;
++	int chan;
++	uint8_t buf[512];
++} sd;
++
++static inline uint32_t
++rd(vm_offset_t b, uint32_t o)
++{
++	uint32_t v = *(volatile uint32_t *)(b + o);
++	__asm__ volatile ("dmb oshld" ::: "memory");
++	return v;
++}
++
++static inline void
++wr(vm_offset_t b, uint32_t o, uint32_t v)
++{
++	*(volatile uint32_t *)(b + o) = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++static void
++sd_sleep_ms(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&sd.chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* Acknowledge the MSM core's bus/IO power requests (it stalls until we do). */
++static void
++sd_pwr_ack(const char *why)
++{
++	for (int i = 0; i < 100; i++) {
++		uint32_t st = rd(sd.hc, MSM_PWR_STATUS) & 0xf;
++		if (st) {
++			uint32_t ack = 0;
++			wr(sd.hc, MSM_PWR_CLEAR, st);
++			if (st & 3) {
++				ack |= 1;       /* BUS_SUCCESS */
++			}
++			if (st & 0xc) {
++				ack |= 4;       /* IO_SUCCESS */
++			}
++			wr(sd.hc, MSM_PWR_CTL, ack);
++			printf("SWEET SD: power request 0x%x after %s acked\n", st, why);
++			return;
++		}
++		delay(100);
++	}
++}
++
++static bool
++sd_reset(uint32_t bits)         /* 1 all, 2 cmd line, 4 data line */
++{
++	wr(sd.hc, SDHCI_CLOCK, (rd(sd.hc, SDHCI_CLOCK) & 0x00ffffff) | (bits << 24));
++	for (int i = 0; i < 1000; i++) {
++		if (!((rd(sd.hc, SDHCI_CLOCK) >> 24) & bits)) {
++			return true;
++		}
++		delay(100);
++	}
++	printf("SWEET SD: reset 0x%x timeout\n", bits);
++	return false;
++}
++
++/* divider n: SD clock = base / (2n), n = 0: base. Same meaning on SDHCI v2 and v3 for n = 0 or 32. */
++static bool
++sd_clock(uint32_t n)
++{
++	uint32_t c = rd(sd.hc, SDHCI_CLOCK) & 0xffff0000;
++	wr(sd.hc, SDHCI_CLOCK, c);
++	c |= ((n & 0xff) << 8) | (((n >> 8) & 3) << 6) | 1;     /* internal clock on */
++	wr(sd.hc, SDHCI_CLOCK, c);
++	for (int i = 0; i < 200; i++) {
++		if (rd(sd.hc, SDHCI_CLOCK) & 2) {               /* stable */
++			wr(sd.hc, SDHCI_CLOCK, c | 4);           /* card clock on */
++			return true;
++		}
++		delay(100);
++	}
++	printf("SWEET SD: internal clock not stable (0x%08x)\n", rd(sd.hc, SDHCI_CLOCK));
++	return false;
++}
++
++static bool
++sd_cmd_allowed(uint32_t idx, bool app)
++{
++	/* read-only: no CMD24/25 write, CMD27, CMD28/29 protect, CMD32/33/38 erase, CMD42 lock ... */
++	static const uint8_t ok[] = {0, 2, 3, 7, 8, 9, 12, 13, 16, 17, 18, 55};
++	static const uint8_t ok_app[] = {6, 13, 41, 51};
++	const uint8_t *l = app ? ok_app : ok;
++	unsigned n = app ? sizeof(ok_app) : sizeof(ok);
++	for (unsigned i = 0; i < n; i++) {
++		if (l[i] == idx) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* Returns 0 or the error interrupt bits (0x10000 timeout, ...); resp[0..3] filled. */
++static uint32_t
++sd_cmd_x(uint32_t idx, uint32_t arg, uint32_t rtype, uint32_t mode, uint32_t *resp, bool app)
++{
++	if (!sd_cmd_allowed(idx, app)) {
++		printf("SWEET SD: refusing %sCMD%u (read-only driver)\n", app ? "A" : "", idx);
++		return 0xffff0000;
++	}
++	uint32_t wait = PRES_CMD_INHIBIT | ((rtype == R_48B || (rtype & F_DATA)) ? PRES_DAT_INHIBIT : 0);
++	for (int i = 0; (rd(sd.hc, SDHCI_PRESENT) & wait); i++) {
++		if (i > 1000) {
++			printf("SWEET SD: CMD%u: line busy (present 0x%08x)\n", idx, rd(sd.hc, SDHCI_PRESENT));
++			sd_reset(6);
++			return 0xfffe0000;
++		}
++		delay(100);
++	}
++	wr(sd.hc, SDHCI_INT, 0xffffffff);
++	wr(sd.hc, SDHCI_ARG, arg);
++	wr(sd.hc, SDHCI_CMD, (((idx & 0x3f) << 8 | rtype) << 16) | mode);
++	uint32_t st = 0;
++	for (int i = 0; i < 20000; i++) {         /* 1 s */
++		st = rd(sd.hc, SDHCI_INT);
++		if (st & (INT_CMD_DONE | INT_ERROR)) {
++			break;
++		}
++		delay(50);
++	}
++	if (!(st & (INT_CMD_DONE | INT_ERROR))) {
++		st = INT_ERROR | 0x10000;                /* treat as timeout */
++	}
++	if (st & INT_ERROR) {
++		sd_reset(6);
++		wr(sd.hc, SDHCI_INT, 0xffffffff);
++		return st & 0xffff0000;
++	}
++	wr(sd.hc, SDHCI_INT, INT_CMD_DONE);
++	if (resp) {
++		for (int i = 0; i < 4; i++) {
++			resp[i] = rd(sd.hc, SDHCI_RESP(i));
++		}
++	}
++	if (rtype == R_48B) {                            /* wait for busy end */
++		for (int i = 0; i < 20000 && !(rd(sd.hc, SDHCI_INT) & (INT_XFER_DONE | INT_ERROR)); i++) {
++			delay(50);
++		}
++		wr(sd.hc, SDHCI_INT, 0xffffffff);
++	}
++	return 0;
++}
++
++static uint32_t
++sd_cmd(uint32_t idx, uint32_t arg, uint32_t rtype, uint32_t *resp)
++{
++	return sd_cmd_x(idx, arg, rtype, 0, resp, false);
++}
++
++static uint32_t
++sd_acmd(uint32_t idx, uint32_t arg, uint32_t rtype, uint32_t *resp)
++{
++	uint32_t r[4];
++	uint32_t e = sd_cmd(55, sd.rca << 16, R_48, r);
++	if (e) {
++		return e;
++	}
++	return sd_cmd_x(idx, arg, rtype, 0, resp, true);
++}
++
++/* Read count blocks by PIO into out (NULL: discard). Returns 0 or error bits. */
++static uint32_t
++sd_read(uint64_t lba, uint32_t count, uint8_t *out)
++{
++	uint32_t r[4];
++	uint32_t mode = (1u << 4);                       /* card to host */
++	if (count > 1) {
++		mode |= (1u << 1) | (1u << 2) | (1u << 5);   /* block count, auto CMD12, multi */
++	}
++	wr(sd.hc, SDHCI_BLOCK, 512 | (count << 16));
++	uint32_t addr = (uint32_t)(sd.hc_block ? lba : lba * 512);
++	uint32_t e = sd_cmd_x(count > 1 ? 18 : 17, addr, R_48 | F_DATA, mode, r, false);
++	if (e) {
++		return e;
++	}
++	for (uint32_t b = 0; b < count; b++) {
++		uint32_t st = 0;
++		for (int i = 0; i < 40000; i++) {             /* 2 s */
++			st = rd(sd.hc, SDHCI_INT);
++			if (st & (INT_READ_READY | INT_ERROR)) {
++				break;
++			}
++			delay(50);
++		}
++		if (!(st & INT_READ_READY)) {
++			sd_reset(6);
++			wr(sd.hc, SDHCI_INT, 0xffffffff);
++			printf("SWEET SD: read lba %llu block %u: status 0x%08x\n", lba, b, st);
++			return (st & 0xffff0000) | 0x8000;
++		}
++		wr(sd.hc, SDHCI_INT, INT_READ_READY);
++		for (int w = 0; w < 128; w++) {
++			uint32_t v = rd(sd.hc, SDHCI_BUFFER);
++			if (out) {
++				memcpy(out + b * 512 + w * 4, &v, 4);
++			}
++		}
++	}
++	for (int i = 0; i < 40000 && !(rd(sd.hc, SDHCI_INT) & (INT_XFER_DONE | INT_ERROR)); i++) {
++		delay(50);
++	}
++	uint32_t st = rd(sd.hc, SDHCI_INT);
++	wr(sd.hc, SDHCI_INT, 0xffffffff);
++	return (st & INT_ERROR) ? (st & 0xffff0000) : 0;
++}
++
++static void
++sd_hex(const char *what, const uint8_t *p, unsigned n)
++{
++	for (unsigned o = 0; o < n; o += 16) {
++		printf("SWEET SD: %s +%03x: %02x %02x %02x %02x %02x %02x %02x %02x  %02x %02x %02x %02x %02x %02x %02x %02x\n",
++		    what, o, p[o], p[o + 1], p[o + 2], p[o + 3], p[o + 4], p[o + 5], p[o + 6], p[o + 7],
++		    p[o + 8], p[o + 9], p[o + 10], p[o + 11], p[o + 12], p[o + 13], p[o + 14], p[o + 15]);
++	}
++}
++
++static bool
++sd_power_up(void)
++{
++	/* card detect: gpio94 input, pull-up, active low */
++	vm_offset_t g = ml_io_map(TLMM_GPIO94_PA, 0x1000);
++	vm_offset_t pads = ml_io_map(TLMM_SDC2_PA, 0x1000);
++	if (!g || !pads) {
++		printf("SWEET SD: TLMM map failed\n");
++		return false;
++	}
++	printf("SWEET SD: gpio94 cfg 0x%08x io 0x%08x, sdc2 pads 0x%08x (before)\n",
++	    rd(g, 0), rd(g, 4), rd(pads, 0));
++	wr(g, 0, 0x3);                                   /* gpio function, 2 mA, pull-up, input */
++	delay(1000);
++	bool present = !(rd(g, 4) & 1);
++	printf("SWEET SD: card detect %s\n", present ? "card present" : "no card");
++	if (!present) {
++		return false;
++	}
++	/* clk: no pull, 16 mA (7); cmd: pull-up, 10 mA (4); data: pull-up, 10 mA (4) */
++	uint32_t p = rd(pads, 0);
++	/* fields (pinctrl-sm6350.c SDC_PINGROUP): clk pull 15:14 drv 8:6, cmd 12:11 / 5:3, data 10:9 / 2:0 */
++	p &= ~((3u << 14) | (7u << 6) | (3u << 11) | (7u << 3) | (3u << 9) | (7u << 0));
++	p |= (0u << 14) | (7u << 6) | (3u << 11) | (4u << 3) | (3u << 9) | (4u << 0);
++	wr(pads, 0, p);
++	printf("SWEET SD: sdc2 pads 0x%08x\n", rd(pads, 0));
++
++	/* power: card VDD, then I/O at 2.96 V (3.3 V signalling) */
++	int e1 = EBUSY, e2 = EBUSY;
++	for (int i = 0; i < 10 && e1 == EBUSY; i++) {     /* touch may be using RPMh */
++		if ((e1 = sweet_rpmh_vreg_enable("ldoe9", 2960)) == EBUSY) {
++			sd_sleep_ms(50);
++		}
++	}
++	for (int i = 0; i < 10 && !e1 && e2 == EBUSY; i++) {
++		if ((e2 = sweet_rpmh_vreg_enable("ldoe6", 2960)) == EBUSY) {
++			sd_sleep_ms(50);
++		}
++	}
++	if (e1 || e2) {
++		printf("SWEET SD: regulators failed (%d %d)\n", e1, e2);
++		return false;
++	}
++	static const char *const cn[] = {"CN0"};
++	(void)sweet_rpmh_bcm_vote(cn, 1);
++	sd_sleep_ms(20);
++
++	/* clocks: apps RCG from TCXO (19.2 MHz, divider 1), then the two branches */
++	sd.gcc = ml_io_map(GCC_PA, GCC_SIZE);
++	if (!sd.gcc) {
++		printf("SWEET SD: GCC map failed\n");
++		return false;
++	}
++	printf("SWEET SD: gcc ahb 0x%08x apps 0x%08x rcg 0x%08x cfg 0x%08x (before)\n",
++	    rd(sd.gcc, GCC_SDCC2_AHB_CBCR), rd(sd.gcc, GCC_SDCC2_APPS_CBCR),
++	    rd(sd.gcc, GCC_SDCC2_CMD_RCGR), rd(sd.gcc, GCC_SDCC2_CFG_RCGR));
++	wr(sd.gcc, GCC_SDCC2_CFG_RCGR, (0u << 8) | 1u);  /* src 0 (bi_tcxo), hid 1 = /1, mode 0 */
++	wr(sd.gcc, GCC_SDCC2_CMD_RCGR, rd(sd.gcc, GCC_SDCC2_CMD_RCGR) | 1);
++	for (int i = 0; i < 100 && (rd(sd.gcc, GCC_SDCC2_CMD_RCGR) & 1); i++) {
++		delay(10);
++	}
++	wr(sd.gcc, GCC_SDCC2_AHB_CBCR, rd(sd.gcc, GCC_SDCC2_AHB_CBCR) | 1);
++	wr(sd.gcc, GCC_SDCC2_APPS_CBCR, rd(sd.gcc, GCC_SDCC2_APPS_CBCR) | 1);
++	bool on = false;
++	for (int i = 0; i < 100; i++) {
++		if (!(rd(sd.gcc, GCC_SDCC2_AHB_CBCR) & CBCR_CLK_OFF) &&
++		    !(rd(sd.gcc, GCC_SDCC2_APPS_CBCR) & CBCR_CLK_OFF)) {
++			on = true;
++			break;
++		}
++		delay(10);
++	}
++	printf("SWEET SD: gcc ahb 0x%08x apps 0x%08x rcg 0x%08x (%s)\n",
++	    rd(sd.gcc, GCC_SDCC2_AHB_CBCR), rd(sd.gcc, GCC_SDCC2_APPS_CBCR),
++	    rd(sd.gcc, GCC_SDCC2_CMD_RCGR), on ? "on" : "STILL OFF");
++	/* Registers of an unclocked block would hang the bus: stop here. */
++	return on;
++}
++
++static bool
++sd_identify(void)
++{
++	uint32_t r[4], e;
++
++	sd.hc = ml_io_map(SD_PA, 0x1000);
++	if (!sd.hc) {
++		return false;
++	}
++	printf("SWEET SD: SDHCI version 0x%04x caps 0x%08x 0x%08x present 0x%08x\n",
++	    rd(sd.hc, SDHCI_VERSION) >> 16, rd(sd.hc, SDHCI_CAPS), rd(sd.hc, SDHCI_CAPS1),
++	    rd(sd.hc, SDHCI_PRESENT));
++	wr(sd.hc, MSM_PWR_MASK, 0xf);
++	sd_reset(1);
++	sd_pwr_ack("reset");
++	/* 3 V pads */
++	uint32_t vs = rd(sd.hc, MSM_VENDOR_SPEC);
++	wr(sd.hc, MSM_VENDOR_SPEC, (vs | MSM_IO_PAD_PWR_SWITCH_EN) & ~MSM_IO_PAD_PWR_SWITCH);
++	wr(sd.hc, SDHCI_INT_EN, 0xffff00ff & ~(1u << 8));
++	wr(sd.hc, SDHCI_SIG_EN, 0);                      /* polled, no interrupts */
++	/* host ctl: 1-bit, card detect forced to "inserted" (our CD is the GPIO) */
++	uint32_t hc = rd(sd.hc, SDHCI_HOSTCTL) & ~0xffu;
++	hc |= (1u << 7) | (1u << 6);
++	wr(sd.hc, SDHCI_HOSTCTL, hc);
++	/* bus power 3.3 V */
++	wr(sd.hc, SDHCI_HOSTCTL, (hc & ~0xff00u) | (0x0eu << 8));
++	wr(sd.hc, SDHCI_HOSTCTL, (hc & ~0xff00u) | (0x0fu << 8));
++	sd_pwr_ack("bus power");
++	/* timeout counter max */
++	wr(sd.hc, SDHCI_CLOCK, (rd(sd.hc, SDHCI_CLOCK) & 0xff00ffff) | (0xeu << 16));
++	if (!sd_clock(32)) {                             /* 19.2 MHz / 64 = 300 kHz */
++		return false;
++	}
++	sd_sleep_ms(2);                                  /* >= 74 clocks */
++
++	e = sd_cmd(0, 0, R_NONE, NULL);
++	printf("SWEET SD: CMD0 -> 0x%x\n", e);
++	e = sd_cmd(8, 0x1aa, R_48, r);
++	bool v2 = (e == 0 && (r[0] & 0xfff) == 0x1aa);
++	printf("SWEET SD: CMD8 -> 0x%x resp 0x%08x (%s)\n", e, e ? 0 : r[0], v2 ? "SD 2.0+" : "old card or no answer");
++	sd.rca = 0;
++	uint32_t ocr = 0;
++	for (int i = 0; i < 100; i++) {                  /* up to ~1 s */
++		e = sd_acmd(41, (v2 ? (1u << 30) : 0) | 0x00ff8000, R_48NC, r);
++		if (e) {
++			printf("SWEET SD: ACMD41 -> 0x%x\n", e);
++			return false;
++		}
++		ocr = r[0];
++		if (ocr & (1u << 31)) {
++			break;
++		}
++		sd_sleep_ms(10);
++	}
++	if (!(ocr & (1u << 31))) {
++		printf("SWEET SD: card stayed busy, OCR 0x%08x\n", ocr);
++		return false;
++	}
++	sd.hc_block = (ocr >> 30) & 1;
++	printf("SWEET SD: OCR 0x%08x (%s)\n", ocr, sd.hc_block ? "SDHC/SDXC" : "SDSC");
++
++	if ((e = sd_cmd(2, 0, R_136, r))) {
++		printf("SWEET SD: CMD2 -> 0x%x\n", e);
++		return false;
++	}
++	/* R2 registers hold CID bits 127:8 shifted down 8 (CRC dropped). Serial not printed. */
++	char name[6] = {(char)(r[2] >> 24), (char)(r[2] >> 16), (char)(r[2] >> 8), (char)r[2], (char)(r[1] >> 24), 0};
++	for (int i = 0; i < 5; i++) {
++		if (name[i] < 0x20 || name[i] > 0x7e) {
++			name[i] = '?';
++		}
++	}
++	printf("SWEET SD: CID manufacturer 0x%02x oem '%c%c' name '%s' rev %u.%u\n",
++	    (r[3] >> 16) & 0xff, (char)(r[3] >> 8), (char)r[3], name, (r[1] >> 20) & 0xf, (r[1] >> 16) & 0xf);
++
++	if ((e = sd_cmd(3, 0, R_48, r))) {
++		printf("SWEET SD: CMD3 -> 0x%x\n", e);
++		return false;
++	}
++	sd.rca = r[0] >> 16;
++	if ((e = sd_cmd(9, sd.rca << 16, R_136, r))) {
++		printf("SWEET SD: CMD9 -> 0x%x\n", e);
++		return false;
++	}
++	uint32_t csd_v = (r[3] >> 22) & 3;
++	if (csd_v == 1) {
++		uint32_t c_size = (r[1] >> 8) & 0x3fffff;
++		sd.sectors = (uint64_t)(c_size + 1) * 1024;
++	} else {
++		/* CSD 1.0: C_SIZE 73:62, C_SIZE_MULT 49:47, READ_BL_LEN 83:80 (all minus 8 after CRC strip) */
++		uint32_t c_size = ((r[2] & 0x3) << 10) | (r[1] >> 22);
++		uint32_t mult = (r[1] >> 7) & 7;
++		uint32_t bl = (r[2] >> 8) & 0xf;
++		sd.sectors = ((uint64_t)(c_size + 1) << (mult + 2)) << bl >> 9;
++	}
++	printf("SWEET SD: CSD v%u, %llu sectors (%llu MiB)\n", csd_v + 1, sd.sectors, sd.sectors >> 11);
++
++	if ((e = sd_cmd(7, sd.rca << 16, R_48B, r))) {
++		printf("SWEET SD: CMD7 -> 0x%x\n", e);
++		return false;
++	}
++	if ((e = sd_acmd(6, 2, R_48, r)) == 0) {         /* 4-bit bus */
++		wr(sd.hc, SDHCI_HOSTCTL, rd(sd.hc, SDHCI_HOSTCTL) | (1u << 1));
++	} else {
++		printf("SWEET SD: ACMD6 -> 0x%x, staying 1-bit\n", e);
++	}
++	if (!sd.hc_block) {
++		(void)sd_cmd(16, 512, R_48, r);
++	}
++	if (!sd_clock(0)) {                              /* 19.2 MHz */
++		return false;
++	}
++	printf("SWEET SD: card ready: 4-bit %s, 19.2 MHz\n",
++	    (rd(sd.hc, SDHCI_HOSTCTL) & 2) ? "on" : "off");
++	return true;
++}
++
++static void
++sd_report(void)
++{
++	uint32_t e = sd_read(0, 1, sd.buf);
++	if (e) {
++		printf("SWEET SD: read of block 0 failed 0x%x\n", e);
++		return;
++	}
++	sd_hex("block 0", sd.buf, 64);
++	if (sd.buf[510] == 0x55 && sd.buf[511] == 0xaa) {
++		for (int i = 0; i < 4; i++) {
++			const uint8_t *pe = sd.buf + 446 + 16 * i;
++			uint32_t start = pe[8] | pe[9] << 8 | pe[10] << 16 | (uint32_t)pe[11] << 24;
++			uint32_t len = pe[12] | pe[13] << 8 | pe[14] << 16 | (uint32_t)pe[15] << 24;
++			if (pe[4]) {
++				printf("SWEET SD: MBR partition %d: type 0x%02x start %u, %u sectors (%u MiB)\n",
++				    i + 1, pe[4], start, len, len >> 11);
++			}
++		}
++	} else {
++		printf("SWEET SD: block 0 has no MBR signature\n");
++	}
++	if (sd_read(1, 1, sd.buf) == 0) {
++		printf("SWEET SD: block 1 %s\n", memcmp(sd.buf, "EFI PART", 8) ? "is not a GPT header" : "is a GPT header");
++	}
++	/* throughput: 1 MiB from block 2048 in 64 KiB reads (PIO, 4-bit, 19.2 MHz) */
++	uint64_t t0 = mach_absolute_time(), ns;
++	for (int i = 0; i < 16; i++) {
++		if ((e = sd_read(2048 + i * 128, 128, NULL))) {
++			printf("SWEET SD: multi-block read failed at chunk %d: 0x%x\n", i, e);
++			return;
++		}
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	printf("SWEET SD: read 1 MiB in %llu ms (%llu KB/s)\n", ns / 1000000, ns ? (1048576ull * 1000000ull / ns) : 0);
++}
++
++static void
++sd_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	sd_sleep_ms(5000);
++	printf("SWEET SD: probe start (read-only)\n");
++	if (sd_power_up() && sd_identify()) {
++		sd_report();
++	}
++	printf("SWEET SD: probe done\n");
++	thread_terminate(current_thread());
++}
++
++void
++sweet_sd_probe(void)
++{
++	int enabled = 0;
++	PE_parse_boot_argn("sweetsd", &enabled, sizeof(enabled));
++	if (!enabled) {
++		return;
++	}
++	thread_t t;
++	if (kernel_thread_start(sd_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++}
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index fd20fc8..7a7912d 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -54,6 +54,7 @@ extern void sweet_keys_init(void);
+ extern void sweet_cpufreq_init(void);
+ extern void sweet_touch_init(void);
+ extern void sweet_usb_probe(void);
++extern void sweet_sd_probe(void);
+ 
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+@@ -663,6 +664,7 @@ sweet_ufs_init(void)
+ 	sweet_keys_init();
+ 	sweet_touch_init();
+ 	sweet_usb_probe();
++	sweet_sd_probe();
+ 	return 0;
+ }
+ 
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index d8ef247..0c4087a 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -20,7 +20,7 @@
+  * sweetusb=3: CDC-ACM serial function instead of Ethernet. Windows,
+  * Linux and macOS bind it to their built-in serial driver (COM port /
+  * ttyACM). It streams the kernel console (from the last 256 KiB) and takes
+- * line commands: help, log on|off, replay, ls <dir>, get <file>, crash.
++ * line commands: help, log on|off, replay, stat, ls <dir>, get <file>, crash.
+  * File contents go base64 between <<<SWEET-BEGIN>>> / <<<SWEET-END>>>
+  * markers (tools/sweet-serial.py decodes them).
+  */
+@@ -207,7 +207,9 @@ sweet_usb_probe(void)
+ #define DEPCMD_SETTRANSFRESOURCE 2
+ #define DEPCMD_SETSTALL         4
+ #define DEPCMD_STARTTRANSFER    6
++#define DEPCMD_ENDTRANSFER      8
+ #define DEPCMD_DEPSTARTCFG      9
++#define DEPCMD_FORCERM          (1u << 11)
+ #define DEPCMD_CMDACT           (1u << 10)
+ 
+ #define TRB_HWO         (1u << 0)
+@@ -274,6 +276,11 @@ static struct {
+ 	char        cmd[512];
+ 	bool        cmd_ready;
+ 	int         cmd_chan;
++	/* link health (stat command) */
++	uint8_t     res_idx[8];     /* transfer resource index from STARTTRANSFER */
++	uint32_t    resets, tx_timeouts;
++	uint64_t    tx_start;       /* mach time of the IN transfer in flight */
++	uint64_t    tx_bytes;
+ } ud;
+ 
+ static void
+@@ -349,7 +356,20 @@ ud_start_trb(unsigned ep, uint32_t trb, uint32_t buf, uint32_t len, uint32_t ctl
+ 		ud_sync(buf, len);
+ 	}
+ 	uint64_t tpa = ud.dma_dev + trb;
+-	ud_epcmd(ep, DEPCMD_STARTTRANSFER, (uint32_t)(tpa >> 32), (uint32_t)tpa, 0);
++	if (ud_epcmd(ep, DEPCMD_STARTTRANSFER, (uint32_t)(tpa >> 32), (uint32_t)tpa, 0) == 0 && ep < 8) {
++		ud.res_idx[ep] = (uint8_t)((dwc_rd(DEPCMD(ep)) >> 16) & 0x7f);
++	}
++	if (ep == EP_TX) {
++		ud.tx_start = mach_absolute_time();
++	}
++}
++
++/* Stop a transfer the host never collected (Linux dwc3 stop_active_transfer). */
++static void
++ud_end_transfer(unsigned ep)
++{
++	ud_epcmd(ep, DEPCMD_ENDTRANSFER | DEPCMD_FORCERM | ((uint32_t)ud.res_idx[ep] << 16), 0, 0, 0);
++	delay(100);
+ }
+ 
+ static void
+@@ -810,8 +830,29 @@ ud_event(uint32_t ev)
+ 	if (ev & 1) {                   /* device event */
+ 		uint32_t type = (ev >> 8) & 0xf;
+ 		if (type == 1) {        /* USB reset */
++			/*
++			 * The host starts over: it will configure us again, so the
++			 * data endpoints must go back to unconfigured. Before this,
++			 * ud.configured stayed true across a reset, ud_configure()
++			 * returned early on the next SET_CONFIGURATION and the port
++			 * opened but stayed silent (FP4 2026-12-28, 0-byte log).
++			 */
++			lck_mtx_lock(ud.lock);
++			if (ud.configured) {
++				ud_end_transfer(EP_RX);
++				if (ud.tx_busy) {
++					ud_end_transfer(EP_TX);
++				}
++				dwc_wr(DALEPENA, dwc_rd(DALEPENA) & ~((1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT)));
++			}
++			ud.configured = false;
++			ud.tx_busy = false;
++			ud.tx_zlp = false;
++			ud.dtr = false;
++			ud.resets++;
++			lck_mtx_unlock(ud.lock);
+ 			dwc_wr(DCFG, dwc_rd(DCFG) & ~(0x7fu << 3));
+-			printf("SWEET USB: bus reset\n");
++			printf("SWEET USB: bus reset (%u)\n", ud.resets);
+ 		} else if (type == 2) { /* connect done */
+ 			uint32_t speed = dwc_rd(DSTS) & 7;
+ 			/* ep0 max packet: 64 at high/full speed (modify action) */
+@@ -886,6 +927,27 @@ ud_event(uint32_t ev)
+ 	}
+ }
+ 
++/* An IN transfer the host has not taken for 1 s is cancelled so output keeps moving. */
++static void
++ud_tx_watchdog(void)
++{
++	static uint64_t limit;
++	if (!limit) {
++		nanoseconds_to_absolutetime(NSEC_PER_SEC, &limit);
++	}
++	if (!ud.tx_busy || !ud.configured || mach_absolute_time() - ud.tx_start < limit) {
++		return;
++	}
++	lck_mtx_lock(ud.lock);
++	if (ud.tx_busy && ud.configured && mach_absolute_time() - ud.tx_start >= limit) {
++		ud_end_transfer(EP_TX);
++		ud.tx_busy = false;
++		ud.tx_zlp = false;
++		ud.tx_timeouts++;
++	}
++	lck_mtx_unlock(ud.lock);
++}
++
+ static void
+ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+@@ -905,6 +967,7 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ 			dwc_wr(GEVNTCOUNT, count);
+ 		}
+ 		if (ud.acm) {
++			ud_tx_watchdog();
+ 			ud_acm_pump();
+ 		} else if ((++ticks % 30000) == 0) {
+ 			printf("SWEET USB: ue0 rx %llu tx %llu frames\n", ud.rx_frames, ud.tx_frames);
+@@ -1053,6 +1116,7 @@ ud_acm_pump(void)
+ 	}
+ 	if (n > 0) {
+ 		ud.tx_busy = true;
++		ud.tx_bytes += n;
+ 		ud.tx_zlp = (n % 512) == 0;     /* end the transfer with a short packet */
+ 		ud_start_trb(EP_TX, UD_TRB_TX, UD_TX, n, TRBCTL_NORMAL);
+ 	}
+@@ -1263,7 +1327,11 @@ ud_cmd_thread(void *arg __unused, wait_result_t wr __unused)
+ 			}
+ 		}
+ 		if (!strcmp(c, "help")) {
+-			ud_out_str("commands: help | log on | log off | replay | ls <dir> | get <file> | crash\r\n");
++			ud_out_str("commands: help | log on | log off | replay | stat | ls <dir> | get <file> | crash\r\n");
++		} else if (!strcmp(c, "stat")) {
++			ud_out_fmt("usb: configured %d dtr %d log %d resets %u tx_timeouts %u tx_busy %d "
++			    "tx %llu bytes, events %u, queued %u\r\n", ud.configured, ud.dtr, ud.log_on,
++			    ud.resets, ud.tx_timeouts, ud.tx_busy, ud.tx_bytes, ud.events, (unsigned)ud_out_count);
+ 		} else if (!strcmp(c, "log")) {
+ 			ud.log_on = strcmp(arg, "off") != 0;
+ 			ud_out_fmt("log %s\r\n", ud.log_on ? "on" : "off");

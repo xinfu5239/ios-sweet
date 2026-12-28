@@ -21,7 +21,16 @@
   0091 (CI 52233652942, images fp4-usb22-a/b) WORKS: COM port + live log on Windows: own SMMU cb + SMR for USB sid 0x540 (ABL leaves it
   unmatched, USFCFG faults). GitHub macOS runners twice failed to pick up jobs on 2026-12-28 (retry worked).
   0092 built (CI 52295703210, Intel runner after ~10 refused attempts on 2026-12-28): image fp4-trace23-a.img =
-  usb serial + sweettrace=Preferences; waiting for the About-page log.
+  usb serial + sweettrace=Preferences. Trace (2026-12-28): About only stalls on the first boot after a fresh
+  root (one-time setup); later boots fine. Settings retries /private/var/hardware/FactoryData (CoreRepairKit,
+  EACCES on mkdir) and gets ENOTSUP from work_interval_ctl - all fast, no stall. Treated as resolved.
+  One run gave a 0-byte log: on a USB bus reset ud.configured stayed true, so the next SET_CONFIGURATION
+  skipped endpoint setup and the port was silent.
+  0093: bus reset ends transfers and unconfigures; IN transfer not collected in 1 s is ended (tx_timeouts);
+  serial `stat` command. New bsd/dev/sweet_sd.c, boot-arg sweetsd=1: READ-ONLY microSD probe (PIO, no DMA/SMMU):
+  gpio94 CD, SDC2 pads, rpmh ldoe9/ldoe6 2.96 V (allowlisted in sweet_rpmh.c), GCC sdcc2 RCG TCXO + branches,
+  MSM pwrctl ack (v5 0x240), identify, read blocks 0/1, 1 MiB timing. Commands outside a read list refused.
+  Next for SD: SMMU sid 0x560 (sm6350.dtsi) + ADMA, then a block device for the root image.
   Kernel download: the artifact blob host is blocked from the agent workspace; run
   `gh workflow run kernel-to-branch.yml --ref fp4 -f run_id=<xnu run>` then `git fetch origin kernel-<run>`.
   That branch holds ONLY kernel.development.sweet + SHA256SUMS (user approved 2026-12-26). Never push
