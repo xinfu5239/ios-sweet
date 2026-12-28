@@ -1,0 +1,79 @@
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index 7fd9be1..eb428f4 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -86,6 +86,41 @@ extern int mach_trap_count;
+  *
+  * Outputs:	none
+  */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++/*
++ * boot-arg sweettrace=<process name>: log every failing BSD syscall of that
++ * process (number, errno and a path argument if there is one). The path is
++ * the first of arg0/arg1 that copies in as a string starting with '/'.
++ * At most 5000 lines.
++ */
++static char sweet_trace_comm[MAXCOMLEN + 1];
++static int sweet_trace_state;           /* 0 unparsed, 1 on, 2 off */
++static uint32_t sweet_trace_lines;
++
++static void
++sweet_trace_syscall(struct proc *p, unsigned int code, int error, const uint64_t *args)
++{
++	if (sweet_trace_state == 0) {
++		sweet_trace_state = (PE_parse_boot_argn("sweettrace", sweet_trace_comm,
++		    sizeof(sweet_trace_comm)) && sweet_trace_comm[0]) ? 1 : 2;
++	}
++	if (sweet_trace_state != 1 || sweet_trace_lines >= 5000 ||
++	    strncmp(p->p_comm, sweet_trace_comm, MAXCOMLEN) != 0) {
++		return;
++	}
++	char path[256];
++	path[0] = 0;
++	for (int i = 0; i < 2 && !path[0]; i++) {
++		size_t done = 0;
++		if (copyinstr((user_addr_t)args[i], path, sizeof(path), &done) != 0 || path[0] != '/') {
++			path[0] = 0;
++		}
++	}
++	sweet_trace_lines++;
++	printf("TRACE %s[%d] sc %u err %d %s\n", p->p_comm, proc_pid(p), code, error, path);
++}
++#endif
++
+ void
+ unix_syscall(
+ 	struct arm_saved_state * state,
+@@ -180,6 +215,11 @@ unix_syscall(
+ 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+ 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++	if (__improbable(error != 0 && error != EJUSTRETURN && error != ERESTART)) {
++		sweet_trace_syscall(proc, code, error, (const uint64_t *)&uthread->uu_arg[0]);
++	}
++#endif
+ 
+ #if CONFIG_MACF
+ skip_syscall:
+diff --git a/bsd/dev/sweet_usb.c b/bsd/dev/sweet_usb.c
+index d2aad64..d8ef247 100644
+--- a/bsd/dev/sweet_usb.c
++++ b/bsd/dev/sweet_usb.c
+@@ -1041,7 +1041,15 @@ ud_acm_pump(void)
+ 		ud_out_head = (ud_out_head + n) % UD_OUT_SIZE;
+ 		ud_out_count -= n;
+ 	} else if (ud.log_on) {
+-		n = sweet_log_copy(&ud.log_pos, tx, UD_TX_MAX);
++		/* log text uses bare LF: send CR LF so terminals start each line at the left */
++		static char raw[UD_TX_MAX / 2];
++		uint32_t r = sweet_log_copy(&ud.log_pos, raw, sizeof(raw));
++		for (uint32_t i = 0; i < r; i++) {
++			if (raw[i] == '\n') {
++				tx[n++] = '\r';
++			}
++			tx[n++] = raw[i];
++		}
+ 	}
+ 	if (n > 0) {
+ 		ud.tx_busy = true;
