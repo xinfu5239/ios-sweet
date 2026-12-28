@@ -36,10 +36,10 @@ index c66b0e4..c219a1e 100644
  	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
 diff --git a/bsd/dev/sweet_sd.c b/bsd/dev/sweet_sd.c
 new file mode 100644
-index 0000000..af9903f
+index 0000000..07efba6
 --- /dev/null
 +++ b/bsd/dev/sweet_sd.c
-@@ -0,0 +1,569 @@
+@@ -0,0 +1,568 @@
 +/*
 + * FP4 microSD (SDHC2 at 0x08804000, "qcom,sdhci-msm-v5"): READ-ONLY probe.
 + *
@@ -593,7 +593,6 @@ index 0000000..af9903f
 +		sd_report();
 +	}
 +	printf("SWEET SD: probe done\n");
-+	thread_terminate(current_thread());
 +}
 +
 +void
