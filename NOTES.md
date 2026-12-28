@@ -20,6 +20,8 @@
   SMMU sid 0x540 is untranslated (DMA is above 4 GiB). FP4 GCC USB offsets from gcc-sm6350.c.
   0091 (CI 52233652942, images fp4-usb22-a/b) WORKS: COM port + live log on Windows: own SMMU cb + SMR for USB sid 0x540 (ABL leaves it
   unmatched, USFCFG faults). GitHub macOS runners twice failed to pick up jobs on 2026-12-28 (retry worked).
+  0092 built (CI 52295703210, Intel runner after ~10 refused attempts on 2026-12-28): image fp4-trace23-a.img =
+  usb serial + sweettrace=Preferences; waiting for the About-page log.
   Kernel download: the artifact blob host is blocked from the agent workspace; run
   `gh workflow run kernel-to-branch.yml --ref fp4 -f run_id=<xnu run>` then `git fetch origin kernel-<run>`.
   That branch holds ONLY kernel.development.sweet + SHA256SUMS (user approved 2026-12-26). Never push
