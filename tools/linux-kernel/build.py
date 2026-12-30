@@ -52,4 +52,8 @@ print('compiling',arg)
 inc=H+'/inc'; shutil.rmtree(inc,ignore_errors=True)
 if arg and subprocess.call([sys.executable,H+'/cc.py','-o',inc]+arg): sys.exit('compile failed')
 os.makedirs(os.path.dirname(out),exist_ok=True)
-sys.exit(subprocess.call([sys.executable,H+'/link.py',out]+[inc+'/'+a.split('=')[0] for a in arg]))
+if subprocess.call([sys.executable,H+'/link.py',out]+[inc+'/'+a.split('=')[0] for a in arg]): sys.exit('link failed')
+# the phone is ARMv8.2: refuse a kernel with newer instructions the CI kernel does not have
+if subprocess.call([sys.executable,H+'/isascan.py',out,os.environ.get('SWEET_CI_KERNEL',H+'/kernel.ci')]):
+    os.rename(out,out+'.BAD-ISA'); sys.exit('kernel uses instructions the phone does not have')
+print('build ok:',out)

@@ -19,7 +19,7 @@ def translate(c):
         elif 'MacOSX15.0.sdk' in x and x.startswith('-I'): i+=1; continue
         elif x=='-arch': i+=2; continue
         out.append(x); i+=1
-    out[1:1]=['-target','arm64-apple-macos15.0','-Qunused-arguments']
+    out[1:1]=['-target','arm64-apple-macos15.0','-mcpu=generic','-Qunused-arguments']
     return out
 if __name__=='__main__':
     load(); outdir='new'; args=sys.argv[1:]

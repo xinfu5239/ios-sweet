@@ -43,7 +43,9 @@
   52333964933 (branch buildtree-52333964933) with ld64-957.1; only sweet_sd.c recompiled, 1.3 s. Control link vs
   the CI kernel: same segments, relocations and functions apart from PGO helpers; both reach the idle loop in QEMU
   (sweetscanout=0 sweetvib=0 sweettouch=0). Images fp4-sd25-a (sweetsd=1) / -b (sweetsd=2) use the Linux kernel,
-  sha256 b521ff95...1446; NOT YET PHONE-TESTED.
+  sha256 b521ff95...1446. PANIC on phone (undefined instr d9010308 = stlur, ARMv8.4, in firehose_buffer.o: clang
+  defaulted to apple-m1). Fixed with -mcpu=generic + isascan.py gate; images fp4-sd26-a/-b, kernel 055da054...a2d9,
+  NOT YET PHONE-TESTED.
   Next for SD: a block device for the root image.
   Kernel download: the artifact blob host is blocked from the agent workspace; run
   `gh workflow run kernel-to-branch.yml --ref fp4 -f run_id=<xnu run>` then `git fetch origin kernel-<run>`.
