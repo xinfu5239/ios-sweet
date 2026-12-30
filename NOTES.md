@@ -35,7 +35,10 @@
   CSD v2 236462080 sectors (115460 MiB), 4-bit 19.2 MHz, MBR p1 type 0x07 start 32768 (exFAT), no GPT,
   PIO read 1 MiB in 166 ms (6.3 MB/s). Boot continued to Home Screen. sweet-serial.py live mode now reopens
   the port after a replug.
-  Next for SD: SMMU sid 0x560 (sm6350.dtsi) + ADMA, then a block device for the root image.
+  0094: sweetsd=2 adds CMD6 High Speed + GCC 50 MHz (gpll0_out_odd/4, falls back to 19.2 MHz if root off),
+  ADMA2 (32-bit via own SMMU cb for sid 0x560 at IOVA 0x400000, or 64-bit 12-byte descriptors if a bypass
+  match exists), 256 KiB bounce area; PIO vs DMA compare (64 KiB + block 0) before a 16 MiB timing run.
+  Next for SD: a block device for the root image.
   Kernel download: the artifact blob host is blocked from the agent workspace; run
   `gh workflow run kernel-to-branch.yml --ref fp4 -f run_id=<xnu run>` then `git fetch origin kernel-<run>`.
   That branch holds ONLY kernel.development.sweet + SHA256SUMS (user approved 2026-12-26). Never push

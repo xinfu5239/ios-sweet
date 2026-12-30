@@ -1,0 +1,461 @@
+diff --git a/bsd/dev/sweet_sd.c b/bsd/dev/sweet_sd.c
+index 07efba6..76b6a13 100644
+--- a/bsd/dev/sweet_sd.c
++++ b/bsd/dev/sweet_sd.c
+@@ -4,7 +4,9 @@
+  * Boot-arg sweetsd=1 runs this once, in its own thread, a few seconds after
+  * the UFS root is up. It powers the slot, identifies the card and reads a
+  * few blocks with programmed I/O (no DMA, so no SMMU stream 0x560 needed),
+- * then prints what it found. It never sends a command that writes, erases
++ * then prints what it found. sweetsd=2 also switches the card to High Speed
++ * (50 MHz) and reads with ADMA2 through our own SMMU context bank for stream
++ * 0x560 (sm6350.dtsi), with PIO comparison reads. It never sends a command that writes, erases
+  * or locks the card: sd_cmd() refuses every index outside a short list.
+  *
+  * Values from the FP4 live device tree (sdhci@8804000, dumped 2026):
+@@ -24,6 +26,10 @@
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include <kern/kalloc.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <arm/caches_internal.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
+@@ -55,11 +61,14 @@ void sweet_sd_probe(void);
+ #define SDHCI_SIG_EN    0x38
+ #define SDHCI_CAPS      0x40
+ #define SDHCI_CAPS1     0x44
++#define SDHCI_ADMA_LO   0x58
++#define SDHCI_ADMA_HI   0x5c
+ #define SDHCI_VERSION   0xfc
+ #define INT_CMD_DONE    (1u << 0)
+ #define INT_XFER_DONE   (1u << 1)
+ #define INT_READ_READY  (1u << 5)
+ #define INT_ERROR       (1u << 15)
++#define INT_ADMA_ERR    (1u << 25)
+ #define PRES_CMD_INHIBIT (1u << 0)
+ #define PRES_DAT_INHIBIT (1u << 1)
+ /* MSM vendor registers (v5) */
+@@ -87,8 +96,18 @@ static struct {
+ 	uint64_t sectors;
+ 	int chan;
+ 	uint8_t buf[512];
++	/* DMA (sweetsd=2) */
++	vm_offset_t dma;        /* descriptor page, then SD_DMA_DATA bytes of data */
++	uint64_t dma_pa, dma_dev;
++	bool dma64;
++	uint32_t clock_khz;
+ } sd;
+ 
++#define SD_DMA_DATA     (256u * 1024u)
++#define SD_DMA_SIZE     (SD_DMA_DATA + 0x1000u)
++#define SD_SID          0x560u          /* sm6350.dtsi sdhc_2 iommus */
++#define SD_IOVA         0x400000u
++
+ static inline uint32_t
+ rd(vm_offset_t b, uint32_t o)
+ {
+@@ -173,7 +192,8 @@ static bool
+ sd_cmd_allowed(uint32_t idx, bool app)
+ {
+ 	/* read-only: no CMD24/25 write, CMD27, CMD28/29 protect, CMD32/33/38 erase, CMD42 lock ... */
+-	static const uint8_t ok[] = {0, 2, 3, 7, 8, 9, 12, 13, 16, 17, 18, 55};
++	/* CMD6 only switches the bus timing (High Speed); it does not touch data */
++	static const uint8_t ok[] = {0, 2, 3, 6, 7, 8, 9, 12, 13, 16, 17, 18, 55};
+ 	static const uint8_t ok_app[] = {6, 13, 41, 51};
+ 	const uint8_t *l = app ? ok_app : ok;
+ 	unsigned n = app ? sizeof(ok_app) : sizeof(ok);
+@@ -505,6 +525,376 @@ sd_identify(void)
+ 	return true;
+ }
+ 
++
++/*
++ * DMA path for SDHC2 (stream 0x560). Same scheme as sweet_usb.c ud_smmu_setup:
++ * use an existing bypass match if ABL/the hypervisor left one, otherwise our
++ * own stage-1 context bank (one not in use, translation off and quiet for
++ * 50 ms once enabled) mapping SD_IOVA -> our DMA area, plus an exact SMR.
++ */
++static bool
++sd_smmu_setup(void)
++{
++	vm_offset_t g = ml_io_map(0x15000000, 0x100000);
++	if (!g) {
++		return false;
++	}
++	uint32_t scr0 = rd(g, 0x0), idr0 = rd(g, 0x20), idr1 = rd(g, 0x24);
++	unsigned nsmr = idr0 & 0xffu, ncb = idr1 & 0xffu;
++	unsigned pgshift = (idr1 & (1u << 31)) ? 16u : 12u;
++	unsigned numpage = 1u << (((idr1 >> 28) & 7u) + 1u);
++	if (scr0 & 1u) {
++		sd.dma_dev = sd.dma_pa;
++		printf("SWEET SD: smmu CLIENTPD: untranslated\n");
++		return true;
++	}
++	if (((2u * numpage) << pgshift) > 0x100000u) {
++		return false;
++	}
++	nsmr = nsmr > 128 ? 128 : nsmr;
++	ncb = ncb > 128 ? 128 : ncb;
++	int free_idx = -1;
++	uint32_t used_cb[4] = {0};
++	for (unsigned i = 0; i < nsmr; i++) {
++		uint32_t smr = rd(g, 0x800 + 4 * i);
++		if (!(smr & (1u << 31))) {
++			free_idx = (int)i;
++			continue;
++		}
++		uint32_t s2cr = rd(g, 0xc00 + 4 * i);
++		if (((s2cr >> 16) & 3u) == 0u) {
++			used_cb[(s2cr & 0x7fu) / 32u] |= 1u << ((s2cr & 0x7fu) % 32u);
++		}
++		uint32_t id = smr & 0xffffu, mask = (smr >> 16) & 0x7fffu;
++		if (((id ^ SD_SID) & ~mask & 0xffffu) == 0) {
++			unsigned type = (s2cr >> 16) & 3u, cb = s2cr & 0xffu;
++			uint32_t sctlr = type == 0 ? rd(g + ((vm_offset_t)(numpage + cb) << pgshift), 0x0) : 0;
++			printf("SWEET SD: sid 0x560 smr%u 0x%08x s2cr 0x%08x (type %u cb %u SCTLR 0x%x)\n",
++			    i, smr, s2cr, type, cb, sctlr);
++			if (type == 1 || (type == 0 && !(sctlr & 1u))) {
++				sd.dma_dev = sd.dma_pa;
++				return true;
++			}
++			return false;
++		}
++	}
++	if (!(scr0 & (1u << 10))) {
++		sd.dma_dev = sd.dma_pa;
++		printf("SWEET SD: sid 0x560 unmatched, bypass\n");
++		return true;
++	}
++	if (free_idx < 0) {
++		printf("SWEET SD: no free stream match entry\n");
++		return false;
++	}
++	vm_offset_t pt = 0;
++	if (kmem_alloc_contig(kernel_map, &pt, 0x4000, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return false;
++	}
++	uint64_t pt_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)pt));
++	volatile uint64_t *l1 = (volatile uint64_t *)pt;
++	volatile uint64_t *l2 = (volatile uint64_t *)(pt + 0x1000);
++	volatile uint64_t *l3 = (volatile uint64_t *)(pt + 0x2000);
++	l1[(SD_IOVA >> 30) & 511u] = (pt_pa + 0x1000) | 3u;
++	l2[(SD_IOVA >> 21) & 511u] = (pt_pa + 0x2000) | 3u;
++	for (unsigned i = 0; i < SD_DMA_SIZE / 0x1000u; i++) {
++		/* page | AF | AP[1] | nG | AttrIndx 0 (Normal NC) */
++		l3[((SD_IOVA >> 12) & 511u) + i] = (sd.dma_pa + 0x1000u * i) |
++		    (1ull << 10) | (1ull << 6) | (1ull << 11) | 3u;
++	}
++	clean_dcache64((addr64_t)pt_pa, 0x3000, TRUE);
++	__asm__ volatile ("dsb sy" ::: "memory");
++
++	vm_offset_t gr1 = g + (1u << pgshift);
++	unsigned f = (unsigned)free_idx;
++	int tried = 0;
++	for (int c = (int)ncb - 2; c >= 3 && tried < 12; --c) {
++		unsigned cb = (unsigned)c;
++		vm_offset_t cbp = g + ((vm_offset_t)(numpage + cb) << pgshift);
++		uint32_t sc = rd(cbp, 0x0);
++		if (((used_cb[cb / 32] >> (cb % 32)) & 1u) || (sc & 1u)) {
++			continue;
++		}
++		++tried;
++		static const uint16_t off[10] = {0x10, 0x20, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c, 0x0};
++		uint32_t sv[10], sv_cbar = rd(gr1, 4 * cb), sv_cba2r = rd(gr1, 0x800 + 4 * cb);
++		for (unsigned i = 0; i < 10; i++) {
++			sv[i] = rd(cbp, off[i]);
++		}
++		wr(cbp, 0x0, 0);
++		wr(gr1, 4 * cb, (1u << 16) | (0xfu << 12) | (3u << 8));     /* S1 trans, S2 bypass */
++		wr(gr1, 0x800 + 4 * cb, 1u);                                   /* VA64 */
++		wr(cbp, 0x10, (1u << 0) | (7u << 15));                         /* TCR2: PASIZE 36 */
++		wr(cbp, 0x20, (uint32_t)pt_pa);
++		wr(cbp, 0x24, (uint32_t)(pt_pa >> 32));
++		wr(cbp, 0x28, 0);
++		wr(cbp, 0x2c, 0);
++		wr(cbp, 0x30, 32u | (1u << 23));                               /* T0SZ 32, 4K, EPD1 */
++		wr(cbp, 0x34, 0);
++		wr(cbp, 0x38, 0x44u);                                          /* MAIR0 attr0 Normal NC */
++		wr(cbp, 0x3c, 0);
++		wr(cbp, 0x58, rd(cbp, 0x58));
++		wr(cbp, 0x618, 0);
++		wr(cbp, 0x7f0, 0);
++		for (unsigned i = 0; i < 1000 && (rd(cbp, 0x7f4) & 1u); i++) {
++			delay(1);
++		}
++		wr(cbp, 0x0, (1u << 0) | (1u << 1) | (1u << 2) | (1u << 5) | (1u << 6) | (1u << 12));
++		delay(50000);
++		uint32_t fsr = rd(cbp, 0x58);
++		if (fsr & 0x1feu) {
++			printf("SWEET SD: cb%u busy (FSR 0x%x); restoring\n", cb, fsr);
++			wr(cbp, 0x0, 0);
++			for (unsigned i = 0; i < 9; i++) {
++				wr(cbp, off[i], sv[i]);
++			}
++			wr(gr1, 4 * cb, sv_cbar);
++			wr(gr1, 0x800 + 4 * cb, sv_cba2r);
++			wr(cbp, 0x58, rd(cbp, 0x58));
++			wr(cbp, 0x618, 0);
++			wr(cbp, 0x0, sv[9]);
++			continue;
++		}
++		wr(g, 0xc00 + 4 * f, (0u << 16) | cb);                         /* S2CR: translate */
++		wr(g, 0x800 + 4 * f, (1u << 31) | SD_SID);                     /* SMR: exact sid */
++		sd.dma_dev = SD_IOVA;
++		printf("SWEET SD: sid 0x560 -> smr%u cb%u, IOVA 0x%x -> 0x%llx\n", f, cb, SD_IOVA, sd.dma_pa);
++		return true;
++	}
++	printf("SWEET SD: no quiet context bank (tried %d)\n", tried);
++	return false;
++}
++
++static bool
++sd_dma_init(void)
++{
++	if (kmem_alloc_contig(kernel_map, &sd.dma, SD_DMA_SIZE, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("SWEET SD: no contiguous DMA memory\n");
++		return false;
++	}
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)sd.dma);
++	if (!pn) {
++		return false;
++	}
++	sd.dma_pa = ptoa_64(pn);
++	if (!sd_smmu_setup()) {
++		printf("SWEET SD: no SMMU path for stream 0x560; DMA not used\n");
++		return false;
++	}
++	bool cap64 = (rd(sd.hc, SDHCI_CAPS) >> 28) & 1;
++	if (sd.dma_dev + SD_DMA_SIZE > (1ull << 32)) {
++		if (!cap64) {
++			printf("SWEET SD: DMA address 0x%llx above 4 GiB and no 64-bit DMA\n", sd.dma_dev);
++			return false;
++		}
++		sd.dma64 = true;
++	}
++	/* DMA select: ADMA2 32-bit (2) or 64-bit (3, 12-byte descriptors) */
++	uint32_t hc = rd(sd.hc, SDHCI_HOSTCTL) & ~(3u << 3);
++	wr(sd.hc, SDHCI_HOSTCTL, hc | ((sd.dma64 ? 3u : 2u) << 3));
++	printf("SWEET SD: DMA ready: ADMA2 %s, device address 0x%llx\n", sd.dma64 ? "64-bit" : "32-bit", sd.dma_dev);
++	return true;
++}
++
++/* Read count (<= 512) blocks by ADMA2 into the DMA area (data at sd.dma + 0x1000). */
++static uint32_t
++sd_read_dma(uint64_t lba, uint32_t count)
++{
++	uint32_t r[4];
++	uint32_t bytes = count * 512, off = 0;
++	volatile uint8_t *d = (volatile uint8_t *)sd.dma;
++	unsigned dsz = sd.dma64 ? 12 : 8, n = 0;
++	if (count == 0 || bytes > SD_DMA_DATA) {
++		return 0xfffd0000;
++	}
++	while (off < bytes) {
++		uint32_t len = bytes - off > 0x10000 ? 0x10000 : bytes - off;
++		uint64_t a = sd.dma_dev + 0x1000 + off;
++		uint32_t attr = 1u | (2u << 4) | ((off + len >= bytes) ? 2u : 0u);  /* valid, tran, end */
++		volatile uint32_t *w = (volatile uint32_t *)(d + n * dsz);
++		w[0] = attr | ((len & 0xffffu) << 16);                            /* 0 means 64 KiB */
++		w[1] = (uint32_t)a;
++		if (sd.dma64) {
++			w[2] = (uint32_t)(a >> 32);
++		}
++		off += len;
++		n++;
++	}
++	clean_dcache64((addr64_t)sd.dma_pa, n * dsz, TRUE);
++	flush_dcache64((addr64_t)(sd.dma_pa + 0x1000), bytes, TRUE);
++	wr(sd.hc, SDHCI_ADMA_LO, (uint32_t)sd.dma_dev);
++	wr(sd.hc, SDHCI_ADMA_HI, (uint32_t)(sd.dma_dev >> 32));
++	uint32_t mode = 1u | (1u << 4);                     /* DMA, card to host */
++	if (count > 1) {
++		mode |= (1u << 1) | (1u << 2) | (1u << 5);
++	}
++	wr(sd.hc, SDHCI_BLOCK, 512 | (count << 16));
++	uint32_t addr = (uint32_t)(sd.hc_block ? lba : lba * 512);
++	uint32_t e = sd_cmd_x(count > 1 ? 18 : 17, addr, R_48 | F_DATA, mode, r, false);
++	if (e) {
++		return e;
++	}
++	uint32_t st = 0;
++	for (int i = 0; i < 100000; i++) {                  /* 5 s */
++		st = rd(sd.hc, SDHCI_INT);
++		if (st & (INT_XFER_DONE | INT_ERROR)) {
++			break;
++		}
++		delay(50);
++	}
++	wr(sd.hc, SDHCI_INT, 0xffffffff);
++	flush_dcache64((addr64_t)(sd.dma_pa + 0x1000), bytes, TRUE);
++	if (!(st & INT_XFER_DONE) || (st & INT_ERROR)) {
++		printf("SWEET SD: DMA read lba %llu x%u: status 0x%08x adma-err 0x%08x\n",
++		    lba, count, st, rd(sd.hc, 0x54));
++		sd_reset(6);
++		return (st & 0xffff0000) | 0x4000;
++	}
++	return 0;
++}
++
++/* CMD6: switch to High Speed, then 50 MHz from GPLL0 odd (200 MHz) / 4. */
++static bool
++sd_high_speed(void)
++{
++	uint32_t r[4], st[16];
++	wr(sd.hc, SDHCI_BLOCK, 64 | (1u << 16));
++	uint32_t e = sd_cmd_x(6, 0x80fffff1, R_48 | F_DATA, 1u << 4, r, false);
++	if (e) {
++		printf("SWEET SD: CMD6 -> 0x%x\n", e);
++		return false;
++	}
++	uint32_t v = 0;
++	for (int i = 0; i < 40000; i++) {
++		v = rd(sd.hc, SDHCI_INT);
++		if (v & (INT_READ_READY | INT_ERROR)) {
++			break;
++		}
++		delay(50);
++	}
++	if (!(v & INT_READ_READY)) {
++		sd_reset(6);
++		wr(sd.hc, SDHCI_INT, 0xffffffff);
++		printf("SWEET SD: CMD6 status block missing (0x%08x)\n", v);
++		return false;
++	}
++	wr(sd.hc, SDHCI_INT, INT_READ_READY);
++	for (int i = 0; i < 16; i++) {
++		st[i] = rd(sd.hc, SDHCI_BUFFER);
++	}
++	for (int i = 0; i < 40000 && !(rd(sd.hc, SDHCI_INT) & (INT_XFER_DONE | INT_ERROR)); i++) {
++		delay(50);
++	}
++	wr(sd.hc, SDHCI_INT, 0xffffffff);
++	uint8_t b16 = (uint8_t)(st[4] & 0xff);              /* status byte 16: group 1 result */
++	if ((b16 & 0xf) != 1) {
++		printf("SWEET SD: card did not switch to High Speed (group 1 result %u)\n", b16 & 0xf);
++		return false;
++	}
++	/* card clock off, HS timing, new GCC rate, card clock on */
++	wr(sd.hc, SDHCI_CLOCK, rd(sd.hc, SDHCI_CLOCK) & ~4u);
++	wr(sd.hc, SDHCI_HOSTCTL, rd(sd.hc, SDHCI_HOSTCTL) | (1u << 2));
++	wr(sd.gcc, GCC_SDCC2_CFG_RCGR, (2u << 8) | 7u);    /* gpll0_out_odd, /4 */
++	wr(sd.gcc, GCC_SDCC2_CMD_RCGR, rd(sd.gcc, GCC_SDCC2_CMD_RCGR) | 1);
++	for (int i = 0; i < 100 && (rd(sd.gcc, GCC_SDCC2_CMD_RCGR) & 1); i++) {
++		delay(10);
++	}
++	uint32_t cmd = rd(sd.gcc, GCC_SDCC2_CMD_RCGR);
++	if (cmd & (1u << 31)) {                             /* root off: GPLL0 odd not running */
++		printf("SWEET SD: 50 MHz source off (rcg 0x%08x); back to 19.2 MHz\n", cmd);
++		wr(sd.gcc, GCC_SDCC2_CFG_RCGR, 1u);
++		wr(sd.gcc, GCC_SDCC2_CMD_RCGR, rd(sd.gcc, GCC_SDCC2_CMD_RCGR) | 1);
++		delay(100);
++		sd_clock(0);
++		return false;
++	}
++	if (!sd_clock(0)) {
++		return false;
++	}
++	sd.clock_khz = 50000;
++	printf("SWEET SD: High Speed, 50 MHz (rcg 0x%08x cfg 0x%08x)\n", cmd, rd(sd.gcc, GCC_SDCC2_CFG_RCGR));
++	return true;
++}
++
++static uint64_t
++sd_ms_since(uint64_t t0)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	return ns / 1000000;
++}
++
++/* sweetsd=2: High Speed + DMA, each step checked against PIO reads. */
++static void
++sd_fast_test(void)
++{
++	uint8_t blk0[512];
++	memcpy(blk0, sd.buf, 512);
++	if (sd_read(0, 1, sd.buf) || memcmp(blk0, sd.buf, 512)) {
++		printf("SWEET SD: block 0 reread at 19.2 MHz differs; stopping\n");
++		return;
++	}
++	if (sd_high_speed()) {
++		if (sd_read(0, 1, sd.buf) || memcmp(blk0, sd.buf, 512)) {
++			printf("SWEET SD: block 0 at 50 MHz differs or failed; back to 19.2 MHz\n");
++			wr(sd.hc, SDHCI_CLOCK, rd(sd.hc, SDHCI_CLOCK) & ~4u);
++			wr(sd.hc, SDHCI_HOSTCTL, rd(sd.hc, SDHCI_HOSTCTL) & ~(1u << 2));
++			wr(sd.gcc, GCC_SDCC2_CFG_RCGR, 1u);
++			wr(sd.gcc, GCC_SDCC2_CMD_RCGR, rd(sd.gcc, GCC_SDCC2_CMD_RCGR) | 1);
++			delay(100);
++			sd_clock(0);
++			return;
++		}
++		uint64_t t0 = mach_absolute_time();
++		for (int i = 0; i < 16; i++) {
++			if (sd_read(2048 + i * 128, 128, NULL)) {
++				printf("SWEET SD: PIO at 50 MHz failed at chunk %d\n", i);
++				return;
++			}
++		}
++		uint64_t ms = sd_ms_since(t0);
++		printf("SWEET SD: PIO 50 MHz: 1 MiB in %llu ms (%llu KB/s)\n", ms, ms ? 1024000 / ms : 0);
++	}
++	if (!sd_dma_init()) {
++		return;
++	}
++	/* integrity: 64 KiB at lba 2048 by PIO and by DMA must match, plus block 0 */
++	uint8_t *ref = kalloc_data(65536, Z_WAITOK);
++	if (!ref) {
++		return;
++	}
++	uint32_t e = sd_read(2048, 128, ref);
++	if (!e) {
++		e = sd_read_dma(2048, 128);
++	}
++	if (e) {
++		printf("SWEET SD: compare read failed 0x%x\n", e);
++		kfree_data(ref, 65536);
++		return;
++	}
++	bool same = memcmp(ref, (const void *)(sd.dma + 0x1000), 65536) == 0;
++	e = sd_read_dma(0, 1);
++	bool same0 = !e && memcmp(blk0, (const void *)(sd.dma + 0x1000), 512) == 0;
++	kfree_data(ref, 65536);
++	printf("SWEET SD: DMA vs PIO: 64 KiB %s, block 0 %s\n", same ? "match" : "DIFFER", same0 ? "match" : "DIFFER");
++	if (!same || !same0) {
++		return;
++	}
++	/* throughput: 16 MiB in 256 KiB DMA reads from lba 2048 */
++	uint64_t t0 = mach_absolute_time();
++	for (int i = 0; i < 64; i++) {
++		if ((e = sd_read_dma(2048 + (uint64_t)i * 512, 512))) {
++			printf("SWEET SD: DMA throughput read failed at chunk %d: 0x%x\n", i, e);
++			return;
++		}
++	}
++	uint64_t ms = sd_ms_since(t0);
++	printf("SWEET SD: DMA %u MHz: 16 MiB in %llu ms (%llu KB/s)\n", sd.clock_khz ? sd.clock_khz / 1000 : 19,
++	    ms, ms ? 16384000 / ms : 0);
++}
++
+ static void
+ sd_report(void)
+ {
+@@ -547,8 +937,13 @@ sd_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+ 	sd_sleep_ms(5000);
+ 	printf("SWEET SD: probe start (read-only)\n");
++	int mode = 1;
++	PE_parse_boot_argn("sweetsd", &mode, sizeof(mode));
+ 	if (sd_power_up() && sd_identify()) {
+ 		sd_report();
++		if (mode >= 2 && sd_read(0, 1, sd.buf) == 0) {
++			sd_fast_test();
++		}
+ 	}
+ 	printf("SWEET SD: probe done\n");
+ }
