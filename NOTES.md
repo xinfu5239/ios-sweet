@@ -55,7 +55,13 @@
   Image fp4-sd27 (kernel built on Linux). PHONE RESULT (2026-12-31): PASS. 256 chunks (26 with data), 8/8 equal to
   PIO, 4 parallel readers 1024 x 64 KiB 0 bad at 21.3 MB/s, 0 retries, 0 errors. Random 4K reads: SD 2803 IOPS
   11.2 MB/s avg 356 us worst 577 us; internal UFS 6888 IOPS 27.6 MB/s avg 145 us worst 381 us (SD about 2.5x slower).
-  Next for SD: first write (ASK HOWARD; the card gets erased), then root from SD: return sdroot0 from
+  Howard 2026-12-31: Transcend may be ERASED, SPLIT layout: MBR p1 exFAT 94208 MiB (Android/PC), p2 the rest
+  (~20.7 GiB) for iOS, made in Windows Disk Management. Restoring Android to userdata needs a separate yes.
+  0096: sdroot0 = MBR p2 when it is 17..64 GiB (else whole card, read-only); writes outside p2 refused in
+  sd_xfer_dma(). sweetsd=4 sweetsdrw=1: destructive write test in p2 (3 x 64 MiB, 1024 random 4K, past-the-end,
+  neighbour checksums). Image fp4-sd28-writetest. NOT YET PHONE-TESTED.
+  Then: copy userdata's first 16 GiB to p2 in OrangeFox (dd, userdata read only), then root from SD.
+  Next for SD: root from SD: return sdroot0 from
   sweet_ufs_rootdev() with a boot-arg (avoids touching IOKitBSDInit.cpp). With Android back on userdata boot with
   ufsrw=0: ufsrw=1 also enables the sweetlog writer to the last 4 MiB of userdata.
   Kernel download: the artifact blob host is blocked from the agent workspace; run

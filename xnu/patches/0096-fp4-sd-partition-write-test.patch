@@ -1,0 +1,335 @@
+diff --git a/bsd/dev/sweet_sd.c b/bsd/dev/sweet_sd.c
+index df2e17a..e1967a5 100644
+--- a/bsd/dev/sweet_sd.c
++++ b/bsd/dev/sweet_sd.c
+@@ -14,6 +14,11 @@
+  * need boot-arg sweetsdrw=1 as well; without it the device is read-only and
+  * the write commands stay refused in sd_cmd_allowed().
+  *
++ * If the card has an MBR with a second partition of 17..64 GiB behind the
++ * first (the "iOS partition"), sdroot0 is only that partition. Writes are
++ * possible only then, and sd_xfer_dma() refuses any write outside it.
++ * sweetsd=4 with sweetsdrw=1 runs a destructive write test in it.
++ *
+  * Values from the FP4 live device tree (sdhci@8804000, dumped 2026):
+  *   vdd    = pm6150a L9 (rpmh "ldoe9"), 2.96 V
+  *   vdd-io = pm6150a L6 (rpmh "ldoe6"), 1.8..2.96 V (2.96 V: 3.3 V signalling)
+@@ -121,7 +126,9 @@ static struct {
+ 	uint32_t clock_khz;
+ 	/* block device (sweetsd=3) */
+ 	uint32_t secsize;
+-	bool writable;          /* boot-arg sweetsdrw=1 */
++	bool writable;          /* boot-arg sweetsdrw=1 and an iOS partition */
++	uint64_t first, count;  /* sectors of the card that sdroot0 covers */
++	bool part;              /* sdroot0 is the iOS partition, not the whole card */
+ 	bool ready;
+ 	int bmajor, cmajor;
+ 	uint32_t retries, errors;
+@@ -770,7 +777,8 @@ sd_xfer_dma(uint64_t lba, uint32_t count, bool write)
+ 	if (count == 0 || bytes > SD_DMA_DATA || lba >= sd.sectors || count > sd.sectors - lba) {
+ 		return 0xfffd0000;
+ 	}
+-	if (write && !sd.writable) {
++	if (write && (!sd.writable || !sd.part || lba < sd.first || lba + count > sd.first + sd.count)) {
++		printf("SWEET SD: REFUSED write lba %llu x%u outside the iOS partition\n", lba, count);
+ 		return 0xfffb0000;
+ 	}
+ 	while (off < bytes) {
+@@ -1053,7 +1061,7 @@ sweet_sd_strategy(buf_t bp)
+ {
+ 	int error = 0;
+ 	caddr_t va = NULL;
+-	uint64_t off = (uint64_t)buf_blkno(bp) * sd.secsize, size = sd.sectors * 512;
++	uint64_t off = (uint64_t)buf_blkno(bp) * sd.secsize, size = sd.count * 512;
+ 	uint32_t count = buf_count(bp);
+ 	bool read = (buf_flags(bp) & B_READ) != 0;
+ 	char *bounce = (char *)(sd.dma + 0x1000);
+@@ -1077,7 +1085,7 @@ sweet_sd_strategy(buf_t bp)
+ 	lck_mtx_lock(&sweet_sd_lock);
+ 	for (uint32_t done = 0; done < count && !error;) {
+ 		uint32_t n = MIN(count - done, SD_DMA_DATA);
+-		uint64_t lba = (off + done) / 512;
++		uint64_t lba = sd.first + (off + done) / 512;
+ 		if (read) {
+ 			error = sd_xfer(lba, n / 512, false);
+ 			if (!error) {
+@@ -1132,7 +1140,7 @@ sweet_sd_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+ 		*f = 4096;
+ 		return 0;
+ 	case DKIOCGETBLOCKCOUNT:
+-		*o = sd.sectors * 512 / sd.secsize;
++		*o = sd.count * 512 / sd.secsize;
+ 		return 0;
+ 	case DKIOCISWRITABLE:
+ 		*f = sd.writable;
+@@ -1164,7 +1172,7 @@ sweet_sd_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
+ static int
+ sweet_sd_psize(__unused dev_t dev)
+ {
+-	return sd.ready ? (int)MIN(sd.sectors * 512 / sd.secsize, INT_MAX) : -1;
++	return sd.ready ? (int)MIN(sd.count * 512 / sd.secsize, INT_MAX) : -1;
+ }
+ 
+ static int
+@@ -1209,6 +1217,35 @@ static const struct cdevsw sweet_sd_cdevsw = {
+ 	.d_type       = D_DISK,
+ };
+ 
++/* The second MBR partition, if it looks like the one made for iOS. */
++static void
++sd_find_partition(void)
++{
++	uint64_t st[2], n[2];
++	sd.first = 0;
++	sd.count = sd.sectors;
++	sd.part = false;
++	if (sd_read(0, 1, sd.buf) || sd.buf[510] != 0x55 || sd.buf[511] != 0xaa) {
++		printf("SWEET SD: no MBR: whole card, read-only\n");
++		return;
++	}
++	for (int i = 0; i < 2; i++) {
++		const uint8_t *pe = sd.buf + 446 + 16 * i;
++		st[i] = pe[8] | pe[9] << 8 | pe[10] << 16 | (uint64_t)pe[11] << 24;
++		n[i] = pe[12] | pe[13] << 8 | pe[14] << 16 | (uint64_t)pe[15] << 24;
++	}
++	if (!n[0] || !st[0] || n[1] < (17ull << 21) || n[1] > (64ull << 21) || (st[1] % 8) ||
++	    st[1] < st[0] + n[0] || st[1] + n[1] > sd.sectors) {
++		printf("SWEET SD: no iOS partition (p2 start %llu size %llu MiB): whole card, read-only\n",
++		    st[1], n[1] >> 11);
++		return;
++	}
++	sd.first = st[1];
++	sd.count = n[1] & ~7ull;
++	sd.part = true;
++	printf("SWEET SD: iOS partition: sector %llu, %llu MiB\n", sd.first, sd.count >> 11);
++}
++
+ static bool
+ sd_publish(void)
+ {
+@@ -1217,6 +1254,7 @@ sd_publish(void)
+ 		return false;
+ 	}
+ 	PE_parse_boot_argn("sweetsdrw", &rw, sizeof(rw));
++	sd_find_partition();
+ 	sd.secsize = DEV_BSIZE;
+ 	sd.bmajor = bdevsw_add(-1, &sweet_sd_bdevsw);
+ 	if (sd.bmajor < 0) {
+@@ -1228,9 +1266,9 @@ sd_publish(void)
+ 	}
+ 	devfs_make_node(makedev(sd.bmajor, 0), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "sdroot0");
+ 	devfs_make_node(makedev(sd.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rsdroot0");
+-	sd.writable = (rw == 1);
++	sd.writable = (rw == 1) && sd.part;
+ 	sd.ready = true;
+-	printf("SWEET SD: disk sdroot0: %llu MiB, %s\n", sd.sectors >> 11, sd.writable ? "READ-WRITE" : "read-only");
++	printf("SWEET SD: disk sdroot0: %llu MiB, %s\n", sd.count >> 11, sd.writable ? "READ-WRITE" : "read-only");
+ 	return true;
+ }
+ 
+@@ -1351,7 +1389,7 @@ sd_selftest(void)
+ 	/* 64 chunks from the partition start (sector 32768), 192 spread over the next 8 GiB */
+ 	for (uint32_t i = 0; i < ST_CHUNKS; i++) {
+ 		bool v = false;
+-		stt.pos[i] = 32768ull * 512 + (uint64_t)(i < 64 ? i : 64 + st_rand(&seed) % 131072) * ST_CHUNK;
++		stt.pos[i] = (sd.part ? 0 : 32768ull * 512) + (uint64_t)(i < 64 ? i : 64 + st_rand(&seed) % 131072) * ST_CHUNK;
+ 		if ((e = st_read(stt.vp, buf, ST_CHUNK, stt.pos[i]))) {
+ 			printf("SWEET SD: self-test read at %llu: error %d\n", stt.pos[i], e);
+ 			goto out;
+@@ -1360,7 +1398,7 @@ sd_selftest(void)
+ 		varied += v;
+ 		if (v && pio_ok + pio_bad < 8) {          /* real data: compare with a PIO read */
+ 			lck_mtx_lock(&sweet_sd_lock);
+-			uint32_t pe = sd_read(stt.pos[i] / 512, ST_CHUNK / 512, ref);
++			uint32_t pe = sd_read(sd.first + stt.pos[i] / 512, ST_CHUNK / 512, ref);
+ 			lck_mtx_unlock(&sweet_sd_lock);
+ 			if (!pe && !memcmp(buf, ref, ST_CHUNK)) {
+ 				pio_ok++;
+@@ -1389,7 +1427,7 @@ sd_selftest(void)
+ 	printf("SWEET SD: 4 readers, 1024 x 64 KiB: %u bad, %llu ms (%llu KB/s)\n", stt.bad, ms, ms ? 65536000 / ms : 0);
+ 	printf("SWEET SD: timing test in 60 s\n");
+ 	sd_sleep_ms(60000);
+-	st_random4k("SD card", "/dev/rsdroot0", 32768ull * 512, 8ull << 30, buf);
++	st_random4k("SD card", "/dev/rsdroot0", sd.part ? 0 : 32768ull * 512, 8ull << 30, buf);
+ 	st_random4k("internal", "/dev/rufsroot0", 0, 8ull << 30, buf);
+ 	printf("SWEET SD: self-test done, %u retries, %u errors\n", sd.retries, sd.errors);
+ out:
+@@ -1402,11 +1440,164 @@ out:
+ 	vnode_close(stt.vp, FREAD, ctx);
+ }
+ 
++/* ---- write test (sweetsd=4 sweetsdrw=1), destroys the iOS partition's contents ---- */
++
++#define WT_BUF          (1024u * 1024u)
++
++/* every 32-bit word depends on its position and the pass, so stale or misplaced data shows */
++static void
++wt_fill(uint32_t *b, uint64_t off, uint32_t n, uint32_t pass)
++{
++	for (uint32_t i = 0; i < n / 4; i++) {
++		uint32_t x = (uint32_t)((off / 4 + i) * 2654435761u) ^ (pass * 0x9e3779b9u) ^ (uint32_t)(off >> 32);
++		b[i] = x ^ (x >> 13);
++	}
++}
++
++static uint32_t
++wt_check(const uint32_t *b, uint64_t off, uint32_t n, uint32_t pass)
++{
++	uint32_t bad = 0;
++	for (uint32_t i = 0; i < n / 4; i++) {
++		uint32_t x = (uint32_t)((off / 4 + i) * 2654435761u) ^ (pass * 0x9e3779b9u) ^ (uint32_t)(off >> 32);
++		bad += b[i] != (x ^ (x >> 13));
++	}
++	return bad;
++}
++
++static int
++wt_write(vnode_t vp, void *buf, uint32_t n, uint64_t off)
++{
++	int resid = 0;
++	vfs_context_t ctx = vfs_context_kernel();
++	int e = vn_rdwr(UIO_WRITE, vp, (caddr_t)buf, (int)n, (off_t)off, UIO_SYSSPACE, 0,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	return e ? e : (resid ? EIO : 0);
++}
++
++/* checksum of the last MiB in front of the partition and the first behind it */
++static uint32_t
++wt_guard(uint8_t *b)
++{
++	uint32_t h = 0;
++	lck_mtx_lock(&sweet_sd_lock);
++	for (int side = 0; side < 2; side++) {
++		uint64_t lba = side ? sd.first + sd.count : sd.first - 2048;
++		if (side && lba + 2048 > sd.sectors) {
++			break;
++		}
++		if (sd_xfer(lba, 2048, false)) {
++			h ^= 0xdead0000u;
++			continue;
++		}
++		memcpy(b, (const void *)(sd.dma + 0x1000), WT_BUF);
++		h = h * 31 + st_sum(b, WT_BUF, NULL);
++	}
++	lck_mtx_unlock(&sweet_sd_lock);
++	return h;
++}
++
++static void
++sd_writetest(void)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	uint32_t *b = kalloc_data(WT_BUF, Z_WAITOK);
++	uint32_t bad = 0, seed;
++	int e = ENOENT;
++	uint64_t t0, ms, size = sd.count * 512;
++
++	if (!sd.writable) {
++		printf("SWEET SD: write test needs sweetsdrw=1 and an iOS partition; nothing written\n");
++		goto out;
++	}
++	for (int i = 0; b && i < 30 && e; i++) {
++		if ((e = vnode_open("/dev/rsdroot0", FREAD | FWRITE, 0, 0, &vp, ctx))) {
++			sd_sleep_ms(1000);
++		}
++	}
++	if (e || !b) {
++		printf("SWEET SD: write test: open error %d\n", e);
++		vp = NULLVP;
++		goto out;
++	}
++	uint32_t guard = wt_guard((uint8_t *)b);
++	/* 1. 64 MiB at the start, the middle and the end of the partition */
++	const uint64_t area[3] = {0, (size / 2) & ~(uint64_t)(WT_BUF - 1), (size - (64ull << 20)) & ~4095ull};
++	for (int a = 0; a < 3; a++) {
++		t0 = mach_absolute_time();
++		for (uint32_t i = 0; i < 64 && !e; i++) {
++			wt_fill(b, area[a] + (uint64_t)i * WT_BUF, WT_BUF, 1);
++			e = wt_write(vp, b, WT_BUF, area[a] + (uint64_t)i * WT_BUF);
++		}
++		ms = sd_ms_since(t0);
++		uint32_t n = 0;
++		for (uint32_t i = 0; i < 64 && !e; i++) {
++			if (!(e = st_read(vp, b, WT_BUF, area[a] + (uint64_t)i * WT_BUF))) {
++				n += wt_check(b, area[a] + (uint64_t)i * WT_BUF, WT_BUF, 1);
++			}
++		}
++		bad += n;
++		printf("SWEET SD: write test: 64 MiB at %llu MiB: %llu ms (%llu KB/s), error %d, %u bad words\n",
++		    area[a] >> 20, ms, ms ? 65536000 / ms : 0, e, n);
++		if (e) {
++			goto done;
++		}
++	}
++	/* 2. 1024 random 4 KiB writes over the first area, then check all of it */
++	static uint8_t hit[16384 / 8];
++	bzero(hit, sizeof(hit));
++	seed = 0x4b1d;
++	uint64_t worst = 0, ns;
++	t0 = mach_absolute_time();
++	for (uint32_t i = 0; i < 1024 && !e; i++) {
++		uint32_t k = st_rand(&seed) % 16384;
++		wt_fill(b, (uint64_t)k * 4096, 4096, 2);
++		uint64_t t = mach_absolute_time();
++		e = wt_write(vp, b, 4096, (uint64_t)k * 4096);
++		t = mach_absolute_time() - t;
++		worst = t > worst ? t : worst;
++		hit[k / 8] |= (uint8_t)(1u << (k % 8));
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	absolutetime_to_nanoseconds(worst, &worst);
++	uint32_t n = 0;
++	for (uint32_t i = 0; i < 64 && !e; i++) {
++		if (!(e = st_read(vp, b, WT_BUF, (uint64_t)i * WT_BUF))) {
++			for (uint32_t j = 0; j < 256; j++) {
++				uint32_t k = i * 256 + j;
++				n += wt_check(b + j * 1024, (uint64_t)k * 4096, 4096, (hit[k / 8] >> (k % 8)) & 1 ? 2 : 1);
++			}
++		}
++	}
++	bad += n;
++	printf("SWEET SD: write test: random 4K: %llu IOPS, %llu KB/s, average %llu us, worst %llu us, error %d, %u bad words\n",
++	    1024 * NSEC_PER_SEC / ns, 4096 * NSEC_PER_SEC / ns, ns / 1024 / 1000, worst / 1000, e, n);
++	/* 3. a write past the end must fail and the neighbours must be untouched */
++	int past = wt_write(vp, b, 4096, size);
++	uint32_t after = wt_guard((uint8_t *)b);
++	printf("SWEET SD: write test: write past the end -> error %d; neighbouring areas %s\n",
++	    past, guard == after ? "unchanged" : "CHANGED");
++	if (!past || guard != after) {
++		bad++;
++	}
++done:
++	printf("SWEET SD: WRITE TEST %s (%u bad, error %d, %u retries, %u errors)\n",
++	    (bad || e) ? "FAILED" : "PASSED", bad, e, sd.retries, sd.errors);
++out:
++	if (vp != NULLVP) {
++		vnode_close(vp, FREAD | FWRITE, ctx);
++	}
++	if (b) {
++		kfree_data(b, WT_BUF);
++	}
++}
++
+ static void
+ sd_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+ 	sd_sleep_ms(5000);
+-	printf("SWEET SD: probe start (read-only)\n");
++	printf("SWEET SD: probe start\n");
+ 	int mode = 1;
+ 	PE_parse_boot_argn("sweetsd", &mode, sizeof(mode));
+ 	if (sd_power_up() && sd_identify()) {
+@@ -1416,7 +1607,11 @@ sd_thread(void *arg __unused, wait_result_t wr __unused)
+ 		}
+ 		if (mode >= 3) {
+ 			if (sd_publish()) {
+-				sd_selftest();
++				if (mode == 4) {
++					sd_writetest();
++				} else {
++					sd_selftest();
++				}
+ 			} else {
+ 				printf("SWEET SD: no disk published\n");
+ 			}
