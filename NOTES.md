@@ -30,6 +30,11 @@
   serial `stat` command. New bsd/dev/sweet_sd.c, boot-arg sweetsd=1: READ-ONLY microSD probe (PIO, no DMA/SMMU):
   gpio94 CD, SDC2 pads, rpmh ldoe9/ldoe6 2.96 V (allowlisted in sweet_rpmh.c), GCC sdcc2 RCG TCXO + branches,
   MSM pwrctl ack (v5 0x240), identify, read blocks 0/1, 1 MiB timing. Commands outside a read list refused.
+  0093 RESULTS (2026-12-30, CI 52333964933, images fp4-sd24-a/b): USB reset recovery works (bus reset (2),
+  log continued). SD probe WORKS on Transcend 128GB: OCR 0xc0ff8000 SDHC, CID mfr 0x74 name USDU1 rev 2.0,
+  CSD v2 236462080 sectors (115460 MiB), 4-bit 19.2 MHz, MBR p1 type 0x07 start 32768 (exFAT), no GPT,
+  PIO read 1 MiB in 166 ms (6.3 MB/s). Boot continued to Home Screen. sweet-serial.py live mode now reopens
+  the port after a replug.
   Next for SD: SMMU sid 0x560 (sm6350.dtsi) + ADMA, then a block device for the root image.
   Kernel download: the artifact blob host is blocked from the agent workspace; run
   `gh workflow run kernel-to-branch.yml --ref fp4 -f run_id=<xnu run>` then `git fetch origin kernel-<run>`.

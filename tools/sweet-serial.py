@@ -47,13 +47,44 @@ def open_port(name):
     return s
 
 
-def live(s):
+def find_port_quiet():
+    for p in serial.tools.list_ports.comports():
+        if p.vid == 0x1209 and p.pid == 0x0002:
+            return p.device
+    return None
+
+
+def live(s, port):
+    """Log until Ctrl+C. If the cable is pulled or the phone reboots, wait and reopen the port."""
     path = os.path.join(HERE, datetime.datetime.now().strftime("sweet-log-%Y%m%d-%H%M%S.txt"))
     print("logging to", path, "(Ctrl+C to stop)")
     with open(path, "ab") as f:
         try:
             while True:
-                data = s.read(65536)
+                try:
+                    data = s.read(65536)
+                except (serial.SerialException, OSError):
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+                    msg = "\n[sweet-serial] port lost, waiting for the phone...\n"
+                    sys.stdout.write(msg)
+                    f.write(msg.encode())
+                    f.flush()
+                    while True:
+                        time.sleep(1)
+                        name = find_port_quiet() or port
+                        try:
+                            s = open_port(name)
+                            break
+                        except (serial.SerialException, OSError):
+                            continue
+                    msg = "[sweet-serial] reconnected on %s\n" % name
+                    sys.stdout.write(msg)
+                    f.write(msg.encode())
+                    f.flush()
+                    continue
                 if data:
                     f.write(data)
                     f.flush()
@@ -122,7 +153,7 @@ def main():
     print("port", port)
     time.sleep(0.5)
     if not args:
-        live(s)
+        live(s, port)
     elif args[0] == "cmd":
         sys.stdout.write(command(s, " ".join(args[1:])).decode("utf-8", "replace"))
         s.write(b"log on\r")
