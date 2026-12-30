@@ -52,7 +52,9 @@
   0095: sweetsd=3 publishes the whole card as sdroot0/rsdroot0 (1 MiB bounce, ADMA2, sleep-wait, 3 tries with
   CMD12/CMD13 recovery), READ-ONLY unless sweetsdrw=1 (never passed yet; CMD24/25 refused otherwise). Self-test via
   /dev/rsdroot0: 256 chunks with data vs PIO, 4 parallel readers, then after 60 s random 4K SD vs rufsroot0.
-  Image fp4-sd27 (kernel built on Linux). NOT YET PHONE-TESTED.
+  Image fp4-sd27 (kernel built on Linux). PHONE RESULT (2026-12-31): PASS. 256 chunks (26 with data), 8/8 equal to
+  PIO, 4 parallel readers 1024 x 64 KiB 0 bad at 21.3 MB/s, 0 retries, 0 errors. Random 4K reads: SD 2803 IOPS
+  11.2 MB/s avg 356 us worst 577 us; internal UFS 6888 IOPS 27.6 MB/s avg 145 us worst 381 us (SD about 2.5x slower).
   Next for SD: first write (ASK HOWARD; the card gets erased), then root from SD: return sdroot0 from
   sweet_ufs_rootdev() with a boot-arg (avoids touching IOKitBSDInit.cpp). With Android back on userdata boot with
   ufsrw=0: ufsrw=1 also enables the sweetlog writer to the last 4 MiB of userdata.
