@@ -1,0 +1,47 @@
+name: buildtree-to-branch
+# Copies what a Linux incremental kernel build needs from a finished xnu run to
+# branch buildtree-<run id> (tools/linux-relink.md): the static archive of our
+# own compiled XNU objects, export lists, generated headers and the patched
+# source. Refuses anything that looks like a KDK library, SDK or device dump.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: id of a finished xnu run
+        required: true
+permissions:
+  contents: write
+  actions: read
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: artifact
+      - name: Push build tree to branch
+        env:
+          RUN_ID: ${{ inputs.run_id }}
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          case "$RUN_ID" in (*[!0-9]*|'') echo "bad run id"; exit 1;; esac
+          ls -laR artifact | head -60
+          mkdir out
+          tar tzf artifact/xnu-buildtree/buildtree.tgz > out/tree.list
+          bad='\.(dtb|dtbo|adt|img|mbn|ipsw|im4p)$|dmesg|demesg|/irq[^/]*\.txt$|/KDKs/|KernelSupport|\.sdk/|sdk-kernel-platform/.'
+          if grep -E "$bad" out/tree.list; then echo "refusing: unexpected files"; exit 1; fi
+          cp artifact/xnu-buildtree/buildtree.tgz out/
+          tar cJf link.txz -C artifact/xnu-kernel kernel.development.sweet.link
+          tar tvJf link.txz
+          split -b 45m link.txz out/link.txz.part
+          cd out
+          sha256sum buildtree.tgz link.txz.part* > SHA256SUMS
+          ls -la
+          git init -q
+          git checkout -q -b "buildtree-$RUN_ID"
+          git add .
+          git -c user.name=ci -c user.email=ci@localhost commit -qm "xnu build tree from run $RUN_ID"
+          git push -q "https://x-access-token:$TOKEN@github.com/$GITHUB_REPOSITORY" "HEAD:refs/heads/buildtree-$RUN_ID"
