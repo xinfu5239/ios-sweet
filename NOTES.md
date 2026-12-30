@@ -44,8 +44,11 @@
   the CI kernel: same segments, relocations and functions apart from PGO helpers; both reach the idle loop in QEMU
   (sweetscanout=0 sweetvib=0 sweettouch=0). Images fp4-sd25-a (sweetsd=1) / -b (sweetsd=2) use the Linux kernel,
   sha256 b521ff95...1446. PANIC on phone (undefined instr d9010308 = stlur, ARMv8.4, in firehose_buffer.o: clang
-  defaulted to apple-m1). Fixed with -mcpu=generic + isascan.py gate; images fp4-sd26-a/-b, kernel 055da054...a2d9,
-  NOT YET PHONE-TESTED.
+  defaulted to apple-m1). Fixed with -mcpu=generic + isascan.py gate; images fp4-sd26-a/-b, kernel 055da054...a2d9.
+  PHONE RESULTS (2026-12-31): both boot and run normally, Linux-built kernels are good. sweetsd=2 on Transcend 128GB:
+  High Speed 50 MHz ok; PIO 1 MiB 166 ms (CPU-bound, same as 19.2 MHz); ABL left smr0 0x560 -> cb0 with SCTLR.M=0,
+  so no own context bank needed and 64-bit ADMA2 reaches RAM above 4 GiB directly (0x1047b4000); DMA == PIO data;
+  16 MiB in 710 ms = 23076 KiB/s (4-bit 50 MHz bus limit is 25 MB/s; faster needs 1.8 V UHS-I).
   Next for SD: a block device for the root image.
   Kernel download: the artifact blob host is blocked from the agent workspace; run
   `gh workflow run kernel-to-branch.yml --ref fp4 -f run_id=<xnu run>` then `git fetch origin kernel-<run>`.
