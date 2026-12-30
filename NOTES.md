@@ -38,6 +38,12 @@
   0094: sweetsd=2 adds CMD6 High Speed + GCC 50 MHz (gpll0_out_odd/4, falls back to 19.2 MHz if root off),
   ADMA2 (32-bit via own SMMU cb for sid 0x560 at IOVA 0x400000, or 64-bit 12-byte descriptors if a bypass
   match exists), 256 KiB bounce area; PIO vs DMA compare (64 KiB + block 0) before a 16 MiB timing run.
+  0094 CI runs 2026-12-30: ~11 attempts, all but one never got a macOS runner.
+  LINUX BUILDS (2026-12-31, tools/linux-kernel/README.md): kernel relinked on Linux from the objects of CI run
+  52333964933 (branch buildtree-52333964933) with ld64-957.1; only sweet_sd.c recompiled, 1.3 s. Control link vs
+  the CI kernel: same segments, relocations and functions apart from PGO helpers; both reach the idle loop in QEMU
+  (sweetscanout=0 sweetvib=0 sweettouch=0). Images fp4-sd25-a (sweetsd=1) / -b (sweetsd=2) use the Linux kernel,
+  sha256 b521ff95...1446; NOT YET PHONE-TESTED.
   Next for SD: a block device for the root image.
   Kernel download: the artifact blob host is blocked from the agent workspace; run
   `gh workflow run kernel-to-branch.yml --ref fp4 -f run_id=<xnu run>` then `git fetch origin kernel-<run>`.
