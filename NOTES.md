@@ -49,7 +49,13 @@
   High Speed 50 MHz ok; PIO 1 MiB 166 ms (CPU-bound, same as 19.2 MHz); ABL left smr0 0x560 -> cb0 with SCTLR.M=0,
   so no own context bank needed and 64-bit ADMA2 reaches RAM above 4 GiB directly (0x1047b4000); DMA == PIO data;
   16 MiB in 710 ms = 23076 KiB/s (4-bit 50 MHz bus limit is 25 MB/s; faster needs 1.8 V UHS-I).
-  Next for SD: a block device for the root image.
+  0095: sweetsd=3 publishes the whole card as sdroot0/rsdroot0 (1 MiB bounce, ADMA2, sleep-wait, 3 tries with
+  CMD12/CMD13 recovery), READ-ONLY unless sweetsdrw=1 (never passed yet; CMD24/25 refused otherwise). Self-test via
+  /dev/rsdroot0: 256 chunks with data vs PIO, 4 parallel readers, then after 60 s random 4K SD vs rufsroot0.
+  Image fp4-sd27 (kernel built on Linux). NOT YET PHONE-TESTED.
+  Next for SD: first write (ASK HOWARD; the card gets erased), then root from SD: return sdroot0 from
+  sweet_ufs_rootdev() with a boot-arg (avoids touching IOKitBSDInit.cpp). With Android back on userdata boot with
+  ufsrw=0: ufsrw=1 also enables the sweetlog writer to the last 4 MiB of userdata.
   Kernel download: the artifact blob host is blocked from the agent workspace; run
   `gh workflow run kernel-to-branch.yml --ref fp4 -f run_id=<xnu run>` then `git fetch origin kernel-<run>`.
   That branch holds ONLY kernel.development.sweet + SHA256SUMS (user approved 2026-12-26). Never push

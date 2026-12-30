@@ -1,0 +1,634 @@
+diff --git a/bsd/dev/sweet_sd.c b/bsd/dev/sweet_sd.c
+index e3dd255..df2e17a 100644
+--- a/bsd/dev/sweet_sd.c
++++ b/bsd/dev/sweet_sd.c
+@@ -9,6 +9,11 @@
+  * 0x560 (sm6350.dtsi), with PIO comparison reads. It never sends a command that writes, erases
+  * or locks the card: sd_cmd() refuses every index outside a short list.
+  *
++ * sweetsd=3 additionally publishes the whole card as the BSD disk sdroot0
++ * (rsdroot0), then runs a read-only self-test through that device. Writes
++ * need boot-arg sweetsdrw=1 as well; without it the device is read-only and
++ * the write commands stay refused in sd_cmd_allowed().
++ *
+  * Values from the FP4 live device tree (sdhci@8804000, dumped 2026):
+  *   vdd    = pm6150a L9 (rpmh "ldoe9"), 2.96 V
+  *   vdd-io = pm6150a L6 (rpmh "ldoe6"), 1.8..2.96 V (2.96 V: 3.3 V signalling)
+@@ -20,7 +25,16 @@
+  */
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <sys/buf.h>
++#include <sys/conf.h>
++#include <sys/disk.h>
+ #include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <sys/vnode.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/locks.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+@@ -30,11 +44,14 @@
+ #include <vm/pmap.h>
+ #include <vm/vm_kern.h>
+ #include <arm/caches_internal.h>
++#include <machine/atomic.h>
++#include <libkern/libkern.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
+ extern int sweet_rpmh_bcm_vote(const char *const *res, unsigned n);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++extern int get_preemption_level(void);
+ void sweet_sd_probe(void);
+ 
+ #define SD_PA           0x08804000u
+@@ -102,9 +119,18 @@ static struct {
+ 	uint64_t dma_pa, dma_dev;
+ 	bool dma64;
+ 	uint32_t clock_khz;
++	/* block device (sweetsd=3) */
++	uint32_t secsize;
++	bool writable;          /* boot-arg sweetsdrw=1 */
++	bool ready;
++	int bmajor, cmajor;
++	uint32_t retries, errors;
+ } sd;
+ 
+-#define SD_DMA_DATA     (256u * 1024u)
++static LCK_GRP_DECLARE(sweet_sd_grp, "sweet_sd");
++static LCK_MTX_DECLARE(sweet_sd_lock, &sweet_sd_grp);
++
++#define SD_DMA_DATA     (1024u * 1024u)
+ #define SD_DMA_SIZE     (SD_DMA_DATA + 0x1000u)
+ #define SD_SID          0x560u          /* sm6350.dtsi sdhc_2 iommus */
+ #define SD_IOVA         0x400000u
+@@ -198,6 +224,9 @@ sd_cmd_allowed(uint32_t idx, bool app)
+ 	static const uint8_t ok_app[] = {6, 13, 41, 51};
+ 	const uint8_t *l = app ? ok_app : ok;
+ 	unsigned n = app ? sizeof(ok_app) : sizeof(ok);
++	if (!app && (idx == 24 || idx == 25)) {
++		return sd.writable;                      /* only with sweetsdrw=1 */
++	}
+ 	for (unsigned i = 0; i < n; i++) {
+ 		if (l[i] == idx) {
+ 			return true;
+@@ -227,12 +256,12 @@ sd_cmd_x(uint32_t idx, uint32_t arg, uint32_t rtype, uint32_t mode, uint32_t *re
+ 	wr(sd.hc, SDHCI_ARG, arg);
+ 	wr(sd.hc, SDHCI_CMD, (((idx & 0x3f) << 8 | rtype) << 16) | mode);
+ 	uint32_t st = 0;
+-	for (int i = 0; i < 20000; i++) {         /* 1 s */
++	for (int i = 0; i < 20200; i++) {         /* 1 s */
+ 		st = rd(sd.hc, SDHCI_INT);
+ 		if (st & (INT_CMD_DONE | INT_ERROR)) {
+ 			break;
+ 		}
+-		delay(50);
++		delay(i < 200 ? 1 : 50);
+ 	}
+ 	if (!(st & (INT_CMD_DONE | INT_ERROR))) {
+ 		st = INT_ERROR | 0x10000;                /* treat as timeout */
+@@ -699,23 +728,57 @@ sd_dma_init(void)
+ 	return true;
+ }
+ 
+-/* Read count (<= 512) blocks by ADMA2 into the DMA area (data at sd.dma + 0x1000). */
++/* Wait for the end of a data transfer: spin briefly, then sleep in 100 us steps. */
+ static uint32_t
+-sd_read_dma(uint64_t lba, uint32_t count)
++sd_wait_xfer(void)
++{
++	uint64_t now = mach_absolute_time(), spin, limit, step;
++	nanoseconds_to_absolutetime(60ull * NSEC_PER_USEC, &spin);
++	nanoseconds_to_absolutetime(5ull * NSEC_PER_SEC, &limit);
++	nanoseconds_to_absolutetime(100ull * NSEC_PER_USEC, &step);
++	spin += now;
++	limit += now;
++	bool sleepable = ml_get_interrupts_enabled() && get_preemption_level() == 0;
++	for (;;) {
++		uint32_t st = rd(sd.hc, SDHCI_INT);
++		if (st & (INT_XFER_DONE | INT_ERROR)) {
++			return st;
++		}
++		now = mach_absolute_time();
++		if (now > limit) {
++			return st;
++		}
++		if (sleepable && now > spin) {
++			if (assert_wait_deadline_with_leeway((event_t)&sd.chan, THREAD_UNINT,
++			    TIMEOUT_URGENCY_SYS_CRITICAL, now + step, 0) == THREAD_WAITING) {
++				thread_block(THREAD_CONTINUE_NULL);
++			}
++		} else {
++			delay(2);
++		}
++	}
++}
++
++/* Move count blocks between the card and the DMA area (data at sd.dma + 0x1000) by ADMA2. */
++static uint32_t
++sd_xfer_dma(uint64_t lba, uint32_t count, bool write)
+ {
+ 	uint32_t r[4];
+ 	uint32_t bytes = count * 512, off = 0;
+ 	volatile uint8_t *d = (volatile uint8_t *)sd.dma;
+ 	unsigned dsz = sd.dma64 ? 12 : 8, n = 0;
+-	if (count == 0 || bytes > SD_DMA_DATA) {
++	if (count == 0 || bytes > SD_DMA_DATA || lba >= sd.sectors || count > sd.sectors - lba) {
+ 		return 0xfffd0000;
+ 	}
++	if (write && !sd.writable) {
++		return 0xfffb0000;
++	}
+ 	while (off < bytes) {
+-		uint32_t len = bytes - off > 0x10000 ? 0x10000 : bytes - off;
++		uint32_t len = bytes - off > 0x8000 ? 0x8000 : bytes - off;
+ 		uint64_t a = sd.dma_dev + 0x1000 + off;
+ 		uint32_t attr = 1u | (2u << 4) | ((off + len >= bytes) ? 2u : 0u);  /* valid, tran, end */
+ 		volatile uint32_t *w = (volatile uint32_t *)(d + n * dsz);
+-		w[0] = attr | ((len & 0xffffu) << 16);                            /* 0 means 64 KiB */
++		w[0] = attr | (len << 16);
+ 		w[1] = (uint32_t)a;
+ 		if (sd.dma64) {
+ 			w[2] = (uint32_t)(a >> 32);
+@@ -725,37 +788,72 @@ sd_read_dma(uint64_t lba, uint32_t count)
+ 	}
+ 	clean_dcache64((addr64_t)sd.dma_pa, n * dsz, TRUE);
+ 	flush_dcache64((addr64_t)(sd.dma_pa + 0x1000), bytes, TRUE);
++	__asm__ volatile ("dsb sy" ::: "memory");
+ 	wr(sd.hc, SDHCI_ADMA_LO, (uint32_t)sd.dma_dev);
+ 	wr(sd.hc, SDHCI_ADMA_HI, (uint32_t)(sd.dma_dev >> 32));
+-	uint32_t mode = 1u | (1u << 4);                     /* DMA, card to host */
++	uint32_t mode = 1u | (write ? 0 : (1u << 4));       /* DMA; bit 4: card to host */
+ 	if (count > 1) {
+-		mode |= (1u << 1) | (1u << 2) | (1u << 5);
++		mode |= (1u << 1) | (1u << 2) | (1u << 5);   /* block count, auto CMD12, multi */
+ 	}
+ 	wr(sd.hc, SDHCI_BLOCK, 512 | (count << 16));
+ 	uint32_t addr = (uint32_t)(sd.hc_block ? lba : lba * 512);
+-	uint32_t e = sd_cmd_x(count > 1 ? 18 : 17, addr, R_48 | F_DATA, mode, r, false);
++	uint32_t idx = write ? (count > 1 ? 25 : 24) : (count > 1 ? 18 : 17);
++	uint32_t e = sd_cmd_x(idx, addr, R_48 | F_DATA, mode, r, false);
+ 	if (e) {
+ 		return e;
+ 	}
+-	uint32_t st = 0;
+-	for (int i = 0; i < 100000; i++) {                  /* 5 s */
+-		st = rd(sd.hc, SDHCI_INT);
+-		if (st & (INT_XFER_DONE | INT_ERROR)) {
+-			break;
+-		}
+-		delay(50);
+-	}
++	uint32_t st = sd_wait_xfer();
+ 	wr(sd.hc, SDHCI_INT, 0xffffffff);
+ 	flush_dcache64((addr64_t)(sd.dma_pa + 0x1000), bytes, TRUE);
+ 	if (!(st & INT_XFER_DONE) || (st & INT_ERROR)) {
+-		printf("SWEET SD: DMA read lba %llu x%u: status 0x%08x adma-err 0x%08x\n",
+-		    lba, count, st, rd(sd.hc, 0x54));
++		printf("SWEET SD: DMA %s lba %llu x%u: status 0x%08x adma-err 0x%08x\n",
++		    write ? "write" : "read", lba, count, st, rd(sd.hc, 0x54));
+ 		sd_reset(6);
+ 		return (st & 0xffff0000) | 0x4000;
+ 	}
+ 	return 0;
+ }
+ 
++static uint32_t
++sd_read_dma(uint64_t lba, uint32_t count)
++{
++	return sd_xfer_dma(lba, count, false);
++}
++
++/* sd_xfer_dma with recovery: stop the card, wait until it is ready, try again. */
++static int
++sd_xfer(uint64_t lba, uint32_t count, bool write)
++{
++	for (int t = 0; t < 3; t++) {
++		uint32_t r[4], e = sd_xfer_dma(lba, count, write);
++		if (!e && write) {
++			/* the card reports programming errors in its status, not on the bus */
++			e = sd_cmd(13, sd.rca << 16, R_48, r);
++			if (!e && (r[0] & 0xfdf90008u)) {
++				printf("SWEET SD: card status 0x%08x after write lba %llu\n", r[0], lba);
++				e = 0x2000;
++			}
++		}
++		if (!e) {
++			return 0;
++		}
++		if ((e & 0xfff80000) == 0xfff80000) {        /* refused, not a card error */
++			return EIO;
++		}
++		sd.retries++;
++		(void)sd_cmd(12, 0, R_48B, r);
++		for (int i = 0; i < 200; i++) {              /* CMD13: transfer state, ready for data */
++			if (sd_cmd(13, sd.rca << 16, R_48, r) == 0 && ((r[0] >> 9) & 0xf) == 4 && (r[0] & (1u << 8))) {
++				break;
++			}
++			sd_sleep_ms(5);
++		}
++	}
++	sd.errors++;
++	printf("SWEET SD: %s lba %llu x%u failed\n", write ? "write" : "read", lba, count);
++	return EIO;
++}
++
+ /* CMD6: switch to High Speed, then 50 MHz from GPLL0 odd (200 MHz) / 4. */
+ static bool
+ sd_high_speed(void)
+@@ -933,6 +1031,377 @@ sd_report(void)
+ 	printf("SWEET SD: read 1 MiB in %llu ms (%llu KB/s)\n", ns / 1000000, ns ? (1048576ull * 1000000ull / ns) : 0);
+ }
+ 
++/* ---- BSD disk sdroot0 / rsdroot0: the whole card, 512-byte sectors ---- */
++
++static int
++sweet_sd_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
++{
++	if (!sd.ready) {
++		return ENXIO;
++	}
++	return ((flags & FWRITE) && !sd.writable) ? EROFS : 0;
++}
++
++static int
++sweet_sd_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static void
++sweet_sd_strategy(buf_t bp)
++{
++	int error = 0;
++	caddr_t va = NULL;
++	uint64_t off = (uint64_t)buf_blkno(bp) * sd.secsize, size = sd.sectors * 512;
++	uint32_t count = buf_count(bp);
++	bool read = (buf_flags(bp) & B_READ) != 0;
++	char *bounce = (char *)(sd.dma + 0x1000);
++
++	buf_setresid(bp, count);
++	if (!read && !sd.writable) {
++		error = EROFS;
++	} else if (off > size || count > size - off || (off | count) % 512) {
++		error = EINVAL;
++	}
++	if (error || count == 0) {
++		goto done;
++	}
++	if (buf_map(bp, &va)) {
++		error = EIO;
++		goto done;
++	}
++	/* physio() from user space leaves a user address here */
++	bool user = (buf_flags(bp) & B_PHYS) && (uint64_t)va < VM_MIN_KERNEL_ADDRESS;
++
++	lck_mtx_lock(&sweet_sd_lock);
++	for (uint32_t done = 0; done < count && !error;) {
++		uint32_t n = MIN(count - done, SD_DMA_DATA);
++		uint64_t lba = (off + done) / 512;
++		if (read) {
++			error = sd_xfer(lba, n / 512, false);
++			if (!error) {
++				if (user) {
++					error = copyout(bounce, (user_addr_t)va + done, n);
++				} else {
++					memcpy(va + done, bounce, n);
++				}
++			}
++		} else {
++			if (user) {
++				error = copyin((user_addr_t)va + done, bounce, n);
++			} else {
++				memcpy(bounce, va + done, n);
++			}
++			/* a retry sends the same bounce data again */
++			if (!error) {
++				error = sd_xfer(lba, n / 512, true);
++			}
++		}
++		if (!error) {
++			done += n;
++			buf_setresid(bp, count - done);
++		}
++	}
++	lck_mtx_unlock(&sweet_sd_lock);
++	buf_unmap(bp);
++done:
++	if (error) {
++		buf_seterror(bp, error);
++	}
++	buf_biodone(bp);
++}
++
++static int
++sweet_sd_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
++{
++	uint32_t *f = (uint32_t *)data;
++	uint64_t *o = (uint64_t *)data;
++
++	switch (cmd) {
++	case DKIOCGETBLOCKSIZE:
++		*f = sd.secsize;
++		return 0;
++	case DKIOCSETBLOCKSIZE:
++		if (*f < DEV_BSIZE || *f > 4096 || (*f & (*f - 1))) {
++			return EINVAL;
++		}
++		sd.secsize = *f;
++		return 0;
++	case DKIOCGETPHYSICALBLOCKSIZE:
++		*f = 4096;
++		return 0;
++	case DKIOCGETBLOCKCOUNT:
++		*o = sd.sectors * 512 / sd.secsize;
++		return 0;
++	case DKIOCISWRITABLE:
++		*f = sd.writable;
++		return 0;
++	case DKIOCSYNCHRONIZE:
++	case DKIOCSYNCHRONIZECACHE:
++		return 0;                       /* a write returns after the card is no longer busy */
++	case DKIOCGETMAXBLOCKCOUNTREAD:
++		*o = SD_DMA_DATA / sd.secsize;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTWRITE:
++		*o = sd.writable ? SD_DMA_DATA / sd.secsize : 0;
++		return 0;
++	case DKIOCGETMAXSEGMENTCOUNTREAD:
++	case DKIOCGETMAXSEGMENTCOUNTWRITE:
++		*o = 1;
++		return 0;
++	default:
++		return ENOTTY;
++	}
++}
++
++static int
++sweet_sd_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	return cmd == DKIOCSETBLOCKSIZE ? ENODEV : sweet_sd_ioctl(dev, cmd, data, flag, p);
++}
++
++static int
++sweet_sd_psize(__unused dev_t dev)
++{
++	return sd.ready ? (int)MIN(sd.sectors * 512 / sd.secsize, INT_MAX) : -1;
++}
++
++static int
++sweet_sd_read(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return physio(sweet_sd_strategy, NULL, dev, B_READ, minphys, uio, (int)sd.secsize);
++}
++
++static int
++sweet_sd_write(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	if (!sd.writable) {
++		return EROFS;
++	}
++	return physio(sweet_sd_strategy, NULL, dev, B_WRITE, minphys, uio, (int)sd.secsize);
++}
++
++static const struct bdevsw sweet_sd_bdevsw = {
++	.d_open     = sweet_sd_open,
++	.d_close    = sweet_sd_close,
++	.d_strategy = sweet_sd_strategy,
++	.d_ioctl    = sweet_sd_ioctl,
++	.d_dump     = eno_dump,
++	.d_psize    = sweet_sd_psize,
++	.d_type     = D_DISK,
++};
++
++static const struct cdevsw sweet_sd_cdevsw = {
++	.d_open       = sweet_sd_open,
++	.d_close      = sweet_sd_close,
++	.d_read       = sweet_sd_read,
++	.d_write      = sweet_sd_write,
++	.d_ioctl      = sweet_sd_cioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = D_DISK,
++};
++
++static bool
++sd_publish(void)
++{
++	uint32_t rw = 0;
++	if (!sd.dma_dev || !sd.sectors) {
++		return false;
++	}
++	PE_parse_boot_argn("sweetsdrw", &rw, sizeof(rw));
++	sd.secsize = DEV_BSIZE;
++	sd.bmajor = bdevsw_add(-1, &sweet_sd_bdevsw);
++	if (sd.bmajor < 0) {
++		return false;
++	}
++	sd.cmajor = cdevsw_add_with_bdev(-1, &sweet_sd_cdevsw, sd.bmajor);
++	if (sd.cmajor < 0) {
++		return false;
++	}
++	devfs_make_node(makedev(sd.bmajor, 0), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "sdroot0");
++	devfs_make_node(makedev(sd.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rsdroot0");
++	sd.writable = (rw == 1);
++	sd.ready = true;
++	printf("SWEET SD: disk sdroot0: %llu MiB, %s\n", sd.sectors >> 11, sd.writable ? "READ-WRITE" : "read-only");
++	return true;
++}
++
++/* ---- read-only self-test through /dev/rsdroot0 ---- */
++
++#define ST_CHUNK        65536u
++#define ST_CHUNKS       256u
++
++static struct {
++	vnode_t vp;
++	uint32_t sum[ST_CHUNKS];
++	uint64_t pos[ST_CHUNKS];
++	uint32_t bad, running;
++} stt;
++
++static uint32_t
++st_sum(const uint8_t *p, uint32_t n, bool *varied)
++{
++	uint32_t h = 2166136261u, first = *(const uint32_t *)(const void *)p;
++	bool v = false;
++	for (uint32_t i = 0; i < n; i += 4) {
++		uint32_t w = *(const uint32_t *)(const void *)(p + i);
++		h = (h ^ w) * 16777619u;
++		h ^= h >> 15;
++		v |= (w != first);
++	}
++	if (varied) {
++		*varied = v;
++	}
++	return h;
++}
++
++static int
++st_read(vnode_t vp, void *buf, uint32_t n, uint64_t off)
++{
++	int resid = 0;
++	vfs_context_t ctx = vfs_context_kernel();
++	int e = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)n, (off_t)off, UIO_SYSSPACE, 0,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	return e ? e : (resid ? EIO : 0);
++}
++
++static uint32_t
++st_rand(uint32_t *x)
++{
++	*x ^= *x << 13;
++	*x ^= *x >> 17;
++	*x ^= *x << 5;
++	return *x;
++}
++
++static void
++st_worker(void *arg, wait_result_t wr __unused)
++{
++	uint32_t seed = (uint32_t)(uintptr_t)arg;
++	uint8_t *buf = kalloc_data(ST_CHUNK, Z_WAITOK);
++	for (uint32_t i = 0; buf && i < ST_CHUNKS; i++) {
++		uint32_t k = st_rand(&seed) % ST_CHUNKS;
++		if (st_read(stt.vp, buf, ST_CHUNK, stt.pos[k]) || st_sum(buf, ST_CHUNK, NULL) != stt.sum[k]) {
++			os_atomic_inc(&stt.bad, relaxed);
++		}
++	}
++	if (buf) {
++		kfree_data(buf, ST_CHUNK);
++	}
++	os_atomic_dec(&stt.running, relaxed);
++}
++
++/* 512 random 4 KiB reads in the first span bytes after base. */
++static void
++st_random4k(const char *what, const char *path, uint64_t base, uint64_t span, void *buf)
++{
++	vnode_t vp = NULLVP;
++	vfs_context_t ctx = vfs_context_kernel();
++	uint32_t seed = 0x5eed1234;
++	int e = vnode_open(path, FREAD, 0, 0, &vp, ctx);
++	if (e) {
++		printf("SWEET SD: %s: open error %d\n", path, e);
++		return;
++	}
++	uint64_t t0 = mach_absolute_time(), worst = 0, ns;
++	int n = 0;
++	for (; n < 512; n++) {
++		uint64_t t = mach_absolute_time();
++		if ((e = st_read(vp, buf, 4096, base + (st_rand(&seed) % (span / 4096)) * 4096))) {
++			break;
++		}
++		t = mach_absolute_time() - t;
++		worst = t > worst ? t : worst;
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	absolutetime_to_nanoseconds(worst, &worst);
++	printf("SWEET SD: %s random 4K: %d reads, error %d, %llu IOPS, %llu KB/s, average %llu us, worst %llu us\n",
++	    what, n, e, ns ? (uint64_t)n * NSEC_PER_SEC / ns : 0, ns ? (uint64_t)n * 4 * NSEC_PER_SEC / ns : 0,
++	    n ? ns / (uint64_t)n / 1000 : 0, worst / 1000);
++	vnode_close(vp, FREAD, ctx);
++}
++
++static void
++sd_selftest(void)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	uint32_t seed = 0x1badcafe, varied = 0, pio_ok = 0, pio_bad = 0;
++	int e = ENOENT;
++	for (int i = 0; i < 30 && e; i++) {              /* /dev may not be mounted yet */
++		if ((e = vnode_open("/dev/rsdroot0", FREAD, 0, 0, &stt.vp, ctx))) {
++			sd_sleep_ms(1000);
++		}
++	}
++	if (e) {
++		printf("SWEET SD: open /dev/rsdroot0: error %d\n", e);
++		return;
++	}
++	uint8_t *buf = kalloc_data(ST_CHUNK, Z_WAITOK), *ref = kalloc_data(ST_CHUNK, Z_WAITOK);
++	if (!buf || !ref) {
++		goto out;
++	}
++	/* 64 chunks from the partition start (sector 32768), 192 spread over the next 8 GiB */
++	for (uint32_t i = 0; i < ST_CHUNKS; i++) {
++		bool v = false;
++		stt.pos[i] = 32768ull * 512 + (uint64_t)(i < 64 ? i : 64 + st_rand(&seed) % 131072) * ST_CHUNK;
++		if ((e = st_read(stt.vp, buf, ST_CHUNK, stt.pos[i]))) {
++			printf("SWEET SD: self-test read at %llu: error %d\n", stt.pos[i], e);
++			goto out;
++		}
++		stt.sum[i] = st_sum(buf, ST_CHUNK, &v);
++		varied += v;
++		if (v && pio_ok + pio_bad < 8) {          /* real data: compare with a PIO read */
++			lck_mtx_lock(&sweet_sd_lock);
++			uint32_t pe = sd_read(stt.pos[i] / 512, ST_CHUNK / 512, ref);
++			lck_mtx_unlock(&sweet_sd_lock);
++			if (!pe && !memcmp(buf, ref, ST_CHUNK)) {
++				pio_ok++;
++			} else {
++				pio_bad++;
++			}
++		}
++	}
++	printf("SWEET SD: self-test: %u chunks read, %u with data; disk vs PIO on those: %u same, %u different\n",
++	    ST_CHUNKS, varied, pio_ok, pio_bad);
++	/* four readers at once, checksums must hold */
++	stt.running = 4;
++	uint64_t t0 = mach_absolute_time();
++	for (uint32_t i = 0; i < 4; i++) {
++		thread_t t;
++		if (kernel_thread_start(st_worker, (void *)(uintptr_t)(0x1111u * (i + 1)), &t) == KERN_SUCCESS) {
++			thread_deallocate(t);
++		} else {
++			os_atomic_dec(&stt.running, relaxed);
++		}
++	}
++	while (os_atomic_load(&stt.running, relaxed)) {
++		sd_sleep_ms(20);
++	}
++	uint64_t ms = sd_ms_since(t0);
++	printf("SWEET SD: 4 readers, 1024 x 64 KiB: %u bad, %llu ms (%llu KB/s)\n", stt.bad, ms, ms ? 65536000 / ms : 0);
++	printf("SWEET SD: timing test in 60 s\n");
++	sd_sleep_ms(60000);
++	st_random4k("SD card", "/dev/rsdroot0", 32768ull * 512, 8ull << 30, buf);
++	st_random4k("internal", "/dev/rufsroot0", 0, 8ull << 30, buf);
++	printf("SWEET SD: self-test done, %u retries, %u errors\n", sd.retries, sd.errors);
++out:
++	if (buf) {
++		kfree_data(buf, ST_CHUNK);
++	}
++	if (ref) {
++		kfree_data(ref, ST_CHUNK);
++	}
++	vnode_close(stt.vp, FREAD, ctx);
++}
++
+ static void
+ sd_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+@@ -945,6 +1414,13 @@ sd_thread(void *arg __unused, wait_result_t wr __unused)
+ 		if (mode >= 2 && sd_read(0, 1, sd.buf) == 0) {
+ 			sd_fast_test();
+ 		}
++		if (mode >= 3) {
++			if (sd_publish()) {
++				sd_selftest();
++			} else {
++				printf("SWEET SD: no disk published\n");
++			}
++		}
+ 	}
+ 	printf("SWEET SD: probe done\n");
+ }
