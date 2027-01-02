@@ -59,7 +59,14 @@
   (~20.7 GiB) for iOS, made in Windows Disk Management. Restoring Android to userdata needs a separate yes.
   0096: sdroot0 = MBR p2 when it is 17..64 GiB (else whole card, read-only); writes outside p2 refused in
   sd_xfer_dma(). sweetsd=4 sweetsdrw=1: destructive write test in p2 (3 x 64 MiB, 1024 random 4K, past-the-end,
-  neighbour checksums). Image fp4-sd28-writetest. NOT YET PHONE-TESTED.
+  neighbour checksums). Image fp4-sd28-writetest. PHONE PASS 2027-01-02 (video): p1 2048+192937984 (type 07),
+  p2 192940032+43520000 (21250 MiB, type 06, RAW); last area 64 MiB in 6053 ms (10827 KB/s); random 4K writes 697
+  IOPS, 2790 KB/s, avg 1433 us, worst 37.6 ms; past the end -> EINVAL; neighbours unchanged; 0 bad/retries/errors.
+  0097: sweetroot=sd (with rd=ufsroot0 sweetsd=3 sweetsdrw=1 rootrw=1): sweet_ufs_rootdev() calls sweet_sd_root()
+  (synchronous card bring-up) and never touches the UFS; the SD disk is published as ufsroot0/rufsroot0 because
+  mount -u / reopens the root by that name. No sweetlog in this mode: use USB serial. Image fp4-sd29-sdroot, plus
+  tools/copy-ios-to-sd.{bat,sh} (OrangeFox: userdata -> p2, sha256 check). NOT YET PHONE-TESTED.
+  Also seen (harmless, old): "hfs_clonefile: cluster_write failed - 34" = HFS defragmentation giving up.
   Then: copy userdata's first 16 GiB to p2 in OrangeFox (dd, userdata read only), then root from SD.
   Next for SD: root from SD: return sdroot0 from
   sweet_ufs_rootdev() with a boot-arg (avoids touching IOKitBSDInit.cpp). With Android back on userdata boot with
